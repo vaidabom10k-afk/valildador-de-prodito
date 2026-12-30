@@ -39,6 +39,16 @@ import {
 } from './src/server/dailyReportWebhook.ts';
 import { importMetricsCsvFallback } from './src/server/csvMetricsImporter.ts';
 import { MockExternalConnectors } from './src/connectors/mockExternalConnectors.ts';
+import { computeHistoricalPriorsFromRecords } from './src/analytics/historicalPriors.ts';
+import { computeFeeReconciliationReport } from './src/analytics/feeReconciliation.ts';
+import { computeConnectorHealthSnapshot } from './src/analytics/connectorHealth.ts';
+import { evaluateWebhookFailureAlert } from './src/server/webhookFailureAlert.ts';
+import {
+  approveDecisionRateLimit,
+  rotateTokenRateLimit,
+} from './src/server/sensitiveRateLimits.ts';
+import { HMAC_ROTATION_POLICY } from './src/middleware/verifyWebhookHmac.ts';
+import { reapStuckExecutionsInStore } from './src/workers/stuckExecutionReaper.ts';
 import { makeSafeId, sha256Hex, store, timingSafeEqualHex } from './src/server/store.ts';
 import type {
   ActionType,
@@ -51,8 +61,17 @@ import type {
 
 interface TenantWebhookConfig {
   webhookUrl: string;
+  keyId: string;
   signingSecret: string;
+  previousKeyId?: string | null;
+  previousSigningSecret?: string | null;
+  previousSecretGraceUntil?: string | null;
   enabled: boolean;
+}
+
+function generateWebhookKeyId(): string {
+  const ym = new Date().toISOString().slice(0, 7).replace('-', '_');
+  return `key_${ym}_${crypto.randomBytes(2).toString('hex')}`;
 }
 
 const tenantWebhooks = new Map<string, TenantWebhookConfig>();
@@ -64,6 +83,7 @@ function getEffectiveWebhookConfig(ownerId: string): TenantWebhookConfig | null 
   if (process.env.DAILY_REPORT_WEBHOOK_URL && process.env.DAILY_REPORT_WEBHOOK_SECRET) {
     return {
       webhookUrl: process.env.DAILY_REPORT_WEBHOOK_URL,
+      keyId: process.env.DAILY_REPORT_WEBHOOK_KEY_ID || 'key_env_primary',
       signingSecret: process.env.DAILY_REPORT_WEBHOOK_SECRET,
       enabled: true,
     };
@@ -1065,7 +1085,11 @@ async function bootstrap() {
   // =========================================================================
   // 2. FASE 3 — APROVAÇÃO, REJEIÇÃO E ROLLBACK COM REVALIDAÇÃO E AUDIT LOG
   // =========================================================================
-  app.post('/v1/decisions/:id/approve', requireOperatorOrTokenAuth, (req: RawBodyRequest, res: Response) => {
+  app.post(
+    '/v1/decisions/:id/approve',
+    requireOperatorOrTokenAuth,
+    approveDecisionRateLimit,
+    (req: RawBodyRequest, res: Response) => {
     const uid = req.operatorUid!;
     const actorId = req.operatorActorId!;
     const id = String(req.params.id);
@@ -1522,6 +1546,7 @@ async function bootstrap() {
   app.post(
     '/v1/shops/:shopId/extension-tokens/rotate',
     requireFirebaseAuth,
+    rotateTokenRateLimit,
     (req: RawBodyRequest, res: Response) => {
       const uid = req.user!.uid;
       const bundle = store.getBundle(uid);
@@ -1554,6 +1579,39 @@ async function bootstrap() {
         return;
       }
 
+      const actorId = req.user!.email ?? uid;
+      store.recordTokenAuditEvent(uid, {
+        tenantId: bundle.profile.tenantId,
+        shopId,
+        tokenId: rotated.newToken.id,
+        tokenPrefix: rotated.newToken.tokenPrefix,
+        eventType: 'token_rotated',
+        actorId,
+        actorRole: 'admin',
+        metadata: {
+          grace_hours: parsed.data.grace_hours,
+          expires_in_days: parsed.data.expires_in_days,
+          revoke_previous_immediately: parsed.data.revoke_previous_immediately,
+          affected_previous_count: rotated.updatedPreviousTokens.length,
+        },
+      });
+      for (const prev of rotated.updatedPreviousTokens) {
+        store.recordTokenAuditEvent(uid, {
+          tenantId: bundle.profile.tenantId,
+          shopId,
+          tokenId: prev.id,
+          tokenPrefix: prev.tokenPrefix,
+          eventType: prev.revokedAt ? 'token_revoked' : 'grace_updated',
+          actorId,
+          actorRole: 'admin',
+          metadata: {
+            grace_until: prev.graceUntil ?? null,
+            revoked_at: prev.revokedAt,
+            replaced_by: rotated.newToken.id,
+          },
+        });
+      }
+
       // O segredo bruto é exibido apenas uma vez na resposta de rotação
       res.status(201).json({
         token_id: rotated.newToken.id,
@@ -1566,6 +1624,192 @@ async function bootstrap() {
         expires_at: rotated.expiresAt,
         token: rotated.newToken,
         updatedPreviousTokens: rotated.updatedPreviousTokens,
+      });
+    },
+  );
+
+  app.get(
+    '/v1/shops/:shopId/extension-tokens',
+    requireFirebaseAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.user!.uid;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+
+      const shopId = String(req.params.shopId ?? '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(shopId) || shopId !== bundle.profile.shopId) {
+        res.status(403).json({ error: 'shop_scope_mismatch' });
+        return;
+      }
+
+      const tokens = bundle.extensionTokens
+        .filter((t) => t.shopId === shopId)
+        .map((t) => ({
+          id: t.id,
+          shop_id: t.shopId,
+          label: t.label,
+          token_prefix: t.tokenPrefix,
+          scope: t.scope ?? 'ingest:write',
+          grace_until: t.graceUntil ?? null,
+          expires_at: t.expiresAt ?? null,
+          revoked_at: t.revokedAt,
+          last_used_at: t.lastUsedAt,
+          created_at: t.createdAt,
+        }));
+
+      res.status(200).json({
+        shop_id: shopId,
+        tokens,
+        audit_log: store.getTokenAuditLogs(uid, shopId),
+      });
+    },
+  );
+
+  app.post(
+    '/v1/shops/:shopId/extension-tokens/:tokenId/revoke',
+    requireFirebaseAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.user!.uid;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+
+      const shopId = String(req.params.shopId ?? '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(shopId) || shopId !== bundle.profile.shopId) {
+        res.status(403).json({ error: 'shop_scope_mismatch' });
+        return;
+      }
+
+      const tokenId = String(req.params.tokenId ?? '').trim();
+      const target = bundle.extensionTokens.find((t) => t.id === tokenId && t.shopId === shopId);
+      if (!target) {
+        res.status(404).json({ error: 'token_not_found' });
+        return;
+      }
+
+      const revoked = store.revokeToken(uid, tokenId);
+      if (!revoked) {
+        res.status(404).json({ error: 'token_not_found' });
+        return;
+      }
+
+      const auditEvent = store.recordTokenAuditEvent(uid, {
+        tenantId: bundle.profile.tenantId,
+        shopId,
+        tokenId: revoked.id,
+        tokenPrefix: revoked.tokenPrefix,
+        eventType: 'token_revoked',
+        actorId: req.user!.email ?? uid,
+        actorRole: 'admin',
+        metadata: { revoked_at: revoked.revokedAt },
+      });
+
+      res.status(200).json({
+        token_id: revoked.id,
+        shop_id: revoked.shopId,
+        status: 'revoked',
+        revoked_at: revoked.revokedAt,
+        token: revoked,
+        audit_event: auditEvent,
+      });
+    },
+  );
+
+  // =========================================================================
+  // 2F. ANALYTICS — PRIORS HISTÓRICOS & RECONCILIAÇÃO DE TAXAS
+  // =========================================================================
+  app.get(
+    '/v1/analytics/historical-priors',
+    requireOperatorOrTokenAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.operatorUid!;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+      const qSchema = z.object({
+        min_samples: z.coerce.number().int().min(1).max(100).default(5),
+        lookback_days: z.coerce.number().int().min(7).max(365).default(90),
+      });
+      const parsed = qSchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(422).json({ error: 'invalid_query_params', issues: parsed.error.issues });
+        return;
+      }
+      const priors = computeHistoricalPriorsFromRecords({
+        decisions: bundle.decisions,
+        outcomes: bundle.outcomes,
+        minSamples: parsed.data.min_samples,
+        lookbackDays: parsed.data.lookback_days,
+      });
+      res.status(200).json({
+        tenant_id: bundle.profile.tenantId,
+        min_samples: parsed.data.min_samples,
+        lookback_days: parsed.data.lookback_days,
+        priors,
+      });
+    },
+  );
+
+  app.get(
+    '/v1/analytics/fee-reconciliation',
+    requireOperatorOrTokenAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.operatorUid!;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+      const qSchema = z.object({
+        lookback_days: z.coerce.number().int().min(7).max(180).default(30),
+        expected_fee_rate: z.coerce.number().min(0).max(0.5).default(0.06),
+      });
+      const parsed = qSchema.safeParse(req.query);
+      if (!parsed.success) {
+        res.status(422).json({ error: 'invalid_query_params', issues: parsed.error.issues });
+        return;
+      }
+      const report = computeFeeReconciliationReport({
+        products: bundle.products,
+        metrics: bundle.dailyMetrics,
+        costProfiles: bundle.costProfiles,
+        lookbackDays: parsed.data.lookback_days,
+        expectedPlatformFeeRate: parsed.data.expected_fee_rate,
+      });
+      res.status(200).json({
+        tenant_id: bundle.profile.tenantId,
+        report,
+      });
+    },
+  );
+
+  app.get(
+    '/v1/health/connectors',
+    requireOperatorOrTokenAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.operatorUid!;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+      const snapshot = computeConnectorHealthSnapshot({
+        products: bundle.products,
+        dailyMetrics: bundle.dailyMetrics,
+        costProfiles: bundle.costProfiles,
+        decisionRuns: bundle.decisionRuns,
+        webhookDeliveries: tenantWebhookDeliveries.get(uid) ?? [],
+      });
+      res.status(200).json({
+        tenant_id: bundle.profile.tenantId,
+        ...snapshot,
       });
     },
   );
@@ -2180,7 +2424,7 @@ async function bootstrap() {
     },
   );
 
-  // Configuração e teste do Alerta Diário via Webhook (HMAC-SHA256 + proteção SSRF)
+  // Configuração e teste do Alerta Diário via Webhook (HMAC-SHA256 Dual-Secret + X-Webhook-Key-Id + SSRF)
   app.get('/api/ops/webhook', requireFirebaseAuth, (req: RawBodyRequest, res: Response) => {
     const uid = req.user!.uid;
     const cfg = getEffectiveWebhookConfig(uid);
@@ -2189,7 +2433,12 @@ async function bootstrap() {
       configured: Boolean(cfg?.webhookUrl && cfg?.signingSecret),
       webhookUrl: cfg?.webhookUrl ?? '',
       enabled: cfg?.enabled ?? false,
+      keyId: cfg?.keyId ?? null,
+      previousKeyId: cfg?.previousKeyId ?? null,
       hasSecret: Boolean(cfg?.signingSecret),
+      previousSecretGraceUntil: cfg?.previousSecretGraceUntil ?? null,
+      rotationPolicy: HMAC_ROTATION_POLICY,
+      failureAlert: evaluateWebhookFailureAlert(deliveries),
       deliveries,
     });
   });
@@ -2207,15 +2456,20 @@ async function bootstrap() {
       return;
     }
 
+    const deliveries = tenantWebhookDeliveries.get(uid) ?? [];
+
     if (!parsed.data.webhookUrl) {
       tenantWebhooks.delete(uid);
       res.json({
         configured: false,
         webhookUrl: '',
         enabled: false,
+        keyId: null,
         hasSecret: false,
+        previousSecretGraceUntil: null,
         newSigningSecret: null,
-        deliveries: tenantWebhookDeliveries.get(uid) ?? [],
+        failureAlert: evaluateWebhookFailureAlert(deliveries),
+        deliveries,
       });
       return;
     }
@@ -2227,10 +2481,28 @@ async function bootstrap() {
       const signingSecret = shouldGenerate
         ? `whsec_${crypto.randomBytes(24).toString('hex')}`
         : existing!.signingSecret;
+      const keyId = shouldGenerate ? generateWebhookKeyId() : existing!.keyId;
+
+      const previousKeyId =
+        Boolean(parsed.data.rotateSecret) && existing?.keyId
+          ? existing.keyId
+          : existing?.previousKeyId ?? null;
+      const previousSigningSecret =
+        Boolean(parsed.data.rotateSecret) && existing?.signingSecret
+          ? existing.signingSecret
+          : existing?.previousSigningSecret ?? null;
+      const previousSecretGraceUntil =
+        Boolean(parsed.data.rotateSecret) && existing?.signingSecret
+          ? new Date(Date.now() + HMAC_ROTATION_POLICY.graceWindowHours * 3_600_000).toISOString()
+          : existing?.previousSecretGraceUntil ?? null;
 
       const nextCfg: TenantWebhookConfig = {
         webhookUrl: safeUrl.toString(),
+        keyId,
         signingSecret,
+        previousKeyId,
+        previousSigningSecret,
+        previousSecretGraceUntil,
         enabled: parsed.data.enabled,
       };
       tenantWebhooks.set(uid, nextCfg);
@@ -2239,9 +2511,13 @@ async function bootstrap() {
         configured: true,
         webhookUrl: nextCfg.webhookUrl,
         enabled: nextCfg.enabled,
+        keyId: nextCfg.keyId,
+        previousKeyId: nextCfg.previousKeyId ?? null,
         hasSecret: true,
+        previousSecretGraceUntil: nextCfg.previousSecretGraceUntil ?? null,
         newSigningSecret: shouldGenerate ? signingSecret : null,
-        deliveries: tenantWebhookDeliveries.get(uid) ?? [],
+        failureAlert: evaluateWebhookFailureAlert(deliveries),
+        deliveries,
       });
     } catch (err) {
       res.status(422).json({
@@ -2270,7 +2546,7 @@ async function bootstrap() {
     const dashboardUrl = process.env.APP_URL || `${req.protocol}://${req.get('host')}`;
 
     if (!cfg || !cfg.webhookUrl) {
-      // Sem destino externo configurado: gera prévia assinada HMAC-SHA256 para validação do contrato
+      const ephemeralKeyId = generateWebhookKeyId();
       const ephemeralSecret = `whsec_preview_${crypto.randomBytes(12).toString('hex')}`;
       const { eventId, payload } = buildDailyWebhookPayload({
         run: latestRun,
@@ -2278,17 +2554,25 @@ async function bootstrap() {
         dashboardUrl,
       });
       const timestamp = String(Math.floor(Date.now() / 1000));
-      const signature = signHmacSha256(ephemeralSecret, timestamp, JSON.stringify(payload));
+      const signature = signHmacSha256(
+        ephemeralSecret,
+        timestamp,
+        JSON.stringify(payload),
+        ephemeralKeyId,
+      );
+      const deliveries = tenantWebhookDeliveries.get(uid) ?? [];
       res.json({
         mode: 'signed_preview',
         headers: {
+          'X-Webhook-Key-Id': ephemeralKeyId,
           'X-Webhook-Event-Id': eventId,
           'X-Webhook-Timestamp': timestamp,
           'X-Webhook-Signature': `sha256=${signature}`,
         },
         payload,
         delivery: null,
-        deliveries: tenantWebhookDeliveries.get(uid) ?? [],
+        failureAlert: evaluateWebhookFailureAlert(deliveries),
+        deliveries,
       });
       return;
     }
@@ -2297,6 +2581,7 @@ async function bootstrap() {
       const delivery = await dispatchDailyReportWebhook(
         {
           webhookUrl: cfg.webhookUrl,
+          keyId: cfg.keyId,
           signingSecret: cfg.signingSecret,
           maxRetries: 2,
           timeoutMs: 6000,
@@ -2308,16 +2593,32 @@ async function bootstrap() {
         },
       );
       recordWebhookDelivery(uid, delivery);
+      const deliveries = tenantWebhookDeliveries.get(uid) ?? [];
       res.json({
         mode: 'live_dispatch',
         delivery,
-        deliveries: tenantWebhookDeliveries.get(uid) ?? [],
+        failureAlert: evaluateWebhookFailureAlert(deliveries),
+        deliveries,
       });
     } catch (err) {
       res.status(422).json({
         error: err instanceof Error ? err.message : 'Falha ao disparar alerta webhook.',
       });
     }
+  });
+
+  // Reaper sob demanda para execuções travadas (> 15 min em in_flight)
+  app.post('/api/ops/reap-stuck', requireFirebaseAuth, (req: RawBodyRequest, res: Response) => {
+    const uid = req.user!.uid;
+    const stuckMinutes =
+      typeof req.body?.stuckMinutes === 'number' && req.body.stuckMinutes >= 1 && req.body.stuckMinutes <= 180
+        ? Math.round(req.body.stuckMinutes)
+        : 15;
+    const summary = reapStuckExecutionsInStore(uid, { stuckMinutes });
+    res.json({
+      stuckMinutes,
+      ...summary,
+    });
   });
 
   // Importador CSV idempotente de contingência (source_type = 'csv_import')

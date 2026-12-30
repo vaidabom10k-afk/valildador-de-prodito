@@ -15,7 +15,43 @@ import {
   formatDateTime,
   formatNumber,
   formatPercent,
+  PHASE_LABELS,
 } from '../lib/format.ts';
+import { computeHistoricalPriorsFromRecords } from '../analytics/historicalPriors.ts';
+import { computeFeeReconciliationReport } from '../analytics/feeReconciliation.ts';
+
+const MONTHLY_REVIEW_PLAN = [
+  {
+    layer: 'unit_cogs e packaging_cost',
+    check: 'Fatura do fornecedor + frete de entrada + insumos',
+    adjust: 'Fechar valid_to do perfil anterior e inserir novo product_cost_profiles',
+    guardrail: 'Nunca sobrescrever histórico; recalcular apenas snapshots futuros',
+  },
+  {
+    layer: 'return_provision_rate',
+    check: 'Reembolsos e devoluções reais dos últimos 30–60 dias',
+    adjust: 'Subir provisão se devolução real exceder o cadastro em >= 2 p.p.',
+    guardrail: 'Se estourar o teto da fase, bloquear escala até saneamento',
+  },
+  {
+    layer: 'Taxas da plataforma / afiliados',
+    check: 'Conciliação entre platform_fees_amount e extratos',
+    adjust: 'Ajustar premissas de margem quando houver mudança de comissão',
+    guardrail: 'Marcar estimated_fields se o extrato ainda não fechou',
+  },
+  {
+    layer: 'ROAS alvo e maxPriceStepPct',
+    check: 'product_decision_outcomes e priors históricos',
+    adjust: 'Subir teto gradualmente só se win_rate >= 65% e lucro líquido subir',
+    guardrail: 'Em queda de margem ou sazonalidade, reduzir passo para <= 4%',
+  },
+  {
+    layer: 'Limiares das 5 fases',
+    check: 'Cobertura de estoque, units_sold_avg_day e rollback',
+    adjust: 'Adaptar lead time de reposição por categoria',
+    guardrail: 'Manter rollback assimétrico (desce rápido em ruptura/prejuízo)',
+  },
+];
 
 interface CalibrationViewProps {
   bundle: TenantStateBundle;
@@ -35,6 +71,7 @@ export function CalibrationView({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [draftNote, setDraftNote] = useState('');
   const [auditFilter, setAuditFilter] = useState<string>('all');
+  const [minPriorSamples, setMinPriorSamples] = useState<1 | 5>(1);
 
   const productMap = useMemo(
     () => new Map<string, Product>(bundle.products.map((p) => [p.id, p])),
@@ -44,6 +81,29 @@ export function CalibrationView({
   const decisionMap = useMemo(
     () => new Map<string, ProductDecision>(bundle.decisions.map((d) => [d.id, d])),
     [bundle.decisions],
+  );
+
+  const historicalPriors = useMemo(
+    () =>
+      computeHistoricalPriorsFromRecords({
+        decisions: bundle.decisions,
+        outcomes: bundle.outcomes,
+        minSamples: minPriorSamples,
+        lookbackDays: 90,
+      }),
+    [bundle.decisions, bundle.outcomes, minPriorSamples],
+  );
+
+  const feeReport = useMemo(
+    () =>
+      computeFeeReconciliationReport({
+        products: bundle.products,
+        metrics: bundle.dailyMetrics,
+        costProfiles: bundle.costProfiles,
+        lookbackDays: 30,
+        expectedPlatformFeeRate: 0.06,
+      }),
+    [bundle.products, bundle.dailyMetrics, bundle.costProfiles],
   );
 
   const summary = useMemo(() => {
@@ -231,6 +291,243 @@ export function CalibrationView({
             </table>
           </div>
         )}
+      </section>
+
+      {/* Motor de Priors Históricos (Passo Conservador de Preço) */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              Priors Históricos &amp; Passo Recomendado de Preço (90 dias)
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Calculado a partir de <span className="font-mono">product_decision_outcomes</span>:
+              só expande teto de teste acima de 4% se taxa de acerto &ge; 65% e delta médio positivo.
+            </p>
+          </div>
+          <div className="flex items-center gap-2 text-xs">
+            <span className="text-[#64748B]">Amostra mínima:</span>
+            <button
+              type="button"
+              onClick={() => setMinPriorSamples(1)}
+              className={`rounded-md border px-2.5 py-1 font-mono text-xs ${
+                minPriorSamples === 1
+                  ? 'border-[#1D4ED8] bg-[#EFF6FF] font-medium text-[#1D4ED8]'
+                  : 'border-[#E2E8F0] text-[#475569]'
+              }`}
+            >
+              &ge; 1
+            </button>
+            <button
+              type="button"
+              onClick={() => setMinPriorSamples(5)}
+              className={`rounded-md border px-2.5 py-1 font-mono text-xs ${
+                minPriorSamples === 5
+                  ? 'border-[#1D4ED8] bg-[#EFF6FF] font-medium text-[#1D4ED8]'
+                  : 'border-[#E2E8F0] text-[#475569]'
+              }`}
+            >
+              &ge; 5 (rigor)
+            </button>
+          </div>
+        </div>
+
+        {historicalPriors.length === 0 ? (
+          <div className="px-6 py-8 text-center text-sm text-[#64748B]">
+            Sem grupos com amostra suficiente (&ge; {minPriorSamples}) nos últimos 90 dias.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-medium text-[#64748B]">
+                  <th className="px-6 py-3">Ação</th>
+                  <th className="px-4 py-3">Fase na decisão</th>
+                  <th className="px-4 py-3 text-right">Amostras</th>
+                  <th className="px-4 py-3 text-right">Win rate</th>
+                  <th className="px-4 py-3 text-right">Delta médio</th>
+                  <th className="px-4 py-3 text-right">Elasticidade ref.</th>
+                  <th className="px-6 py-3 text-right">Passo preço rec.</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {historicalPriors.map((prior) => (
+                  <tr
+                    key={`${prior.action_type}_${prior.phase_at_decision}`}
+                    className="hover:bg-[#F8FAFC]"
+                  >
+                    <td className="px-6 py-3 font-medium text-[#0F172A]">
+                      {ACTION_LABELS[prior.action_type as keyof typeof ACTION_LABELS] ??
+                        prior.action_type}
+                    </td>
+                    <td className="px-4 py-3 text-[#475569]">
+                      {PHASE_LABELS[prior.phase_at_decision as keyof typeof PHASE_LABELS] ??
+                        prior.phase_at_decision}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#0F172A]">
+                      {prior.sample_size}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#0F172A]">
+                      {formatPercent(prior.win_rate, 1)}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right font-mono font-medium tabular-nums ${
+                        prior.avg_profit_delta >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                      }`}
+                    >
+                      {prior.avg_profit_delta >= 0 ? '+' : ''}
+                      {formatCurrency(prior.avg_profit_delta, bundle.profile.currency)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#475569]">
+                      {prior.reference_elasticity != null
+                        ? formatNumber(prior.reference_elasticity, 2)
+                        : '—'}
+                    </td>
+                    <td className="px-6 py-3 text-right font-mono font-semibold tabular-nums text-[#1D4ED8]">
+                      +{formatNumber(prior.recommended_price_step_pct * 100, 0)}%
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Relatório de Reconciliação de Taxas e Devoluções */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              Reconciliação de Taxas da Plataforma, Afiliados e Devoluções (30 dias)
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Detecta desvios &ge; 2 p.p. em taxas ou provisão de reembolso e quantifica o impacto
+              líquido na margem real por SKU.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-4 font-mono text-xs tabular-nums text-[#475569]">
+            <span>
+              Take rate médio:{' '}
+              <strong className="text-[#0F172A]">
+                {formatPercent(feeReport.avgCombinedTakeRate, 1)}
+              </strong>
+            </span>
+            <span>
+              SKUs com drift:{' '}
+              <strong className={feeReport.skusWithDrift > 0 ? 'text-[#DC2626]' : 'text-[#16A34A]'}>
+                {feeReport.skusWithDrift}
+              </strong>
+            </span>
+          </div>
+        </div>
+
+        {feeReport.rows.length === 0 ? (
+          <div className="px-6 py-8 text-center text-sm text-[#64748B]">
+            Sem métricas nos últimos 30 dias para conciliar taxas e reembolsos.
+          </div>
+        ) : (
+          <div className="overflow-x-auto">
+            <table className="w-full text-left text-xs">
+              <thead>
+                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-medium text-[#64748B]">
+                  <th className="px-6 py-3">SKU</th>
+                  <th className="px-4 py-3 text-right">Taxa plat.</th>
+                  <th className="px-4 py-3 text-right">Afiliados</th>
+                  <th className="px-4 py-3 text-right">Devolução real</th>
+                  <th className="px-4 py-3 text-right">Provisão cad.</th>
+                  <th className="px-4 py-3 text-right">Impacto margem</th>
+                  <th className="px-6 py-3">Diagnóstico</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-[#E2E8F0]">
+                {feeReport.rows.map((row) => (
+                  <tr key={row.productId} className="hover:bg-[#F8FAFC]">
+                    <td className="px-6 py-3">
+                      <div className="font-medium text-[#0F172A]">{row.productTitle}</div>
+                      <div className="font-mono text-[11px] text-[#64748B]">
+                        {row.externalSkuId} · {row.daysAnalyzed}d
+                      </div>
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#0F172A]">
+                      {formatPercent(row.effectivePlatformFeeRate, 1)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#475569]">
+                      {formatPercent(row.effectiveAffiliateRate, 1)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#0F172A]">
+                      {formatPercent(row.observedRefundRate, 1)}
+                    </td>
+                    <td className="px-4 py-3 text-right font-mono tabular-nums text-[#475569]">
+                      {row.configuredRefundProvisionRate != null
+                        ? formatPercent(row.configuredRefundProvisionRate, 1)
+                        : '—'}
+                    </td>
+                    <td
+                      className={`px-4 py-3 text-right font-mono font-medium tabular-nums ${
+                        row.marginImpactBrl >= 0 ? 'text-[#16A34A]' : 'text-[#DC2626]'
+                      }`}
+                    >
+                      {row.marginImpactBrl >= 0 ? '+' : ''}
+                      {formatCurrency(row.marginImpactBrl, bundle.profile.currency)}
+                    </td>
+                    <td className="px-6 py-3 text-[11px]">
+                      {row.flags.length === 0 ? (
+                        <span className="font-medium text-[#16A34A]">Conciliado</span>
+                      ) : (
+                        <span
+                          className={`font-mono ${
+                            row.status === 'drift_alert' ? 'text-[#DC2626]' : 'text-[#D97706]'
+                          }`}
+                        >
+                          {row.flags.join(' · ')}
+                        </span>
+                      )}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </section>
+
+      {/* Plano de Revisão Mensal de Custos e Limiares */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="border-b border-[#E2E8F0] px-6 py-4">
+          <h2 className="text-base font-semibold text-[#0F172A]">
+            Plano de Revisão Mensal de Custos e Limiares (1º Dia Útil)
+          </h2>
+          <p className="mt-0.5 text-xs text-[#64748B]">
+            Rotina de recalibração mensal obrigatória antes de expandir ciclos em{' '}
+            <span className="font-mono">semi_auto</span> ou{' '}
+            <span className="font-mono">auto_capped</span>.
+          </p>
+        </div>
+        <div className="overflow-x-auto">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-medium text-[#64748B]">
+                <th className="px-6 py-3">Parâmetro / Camada</th>
+                <th className="px-4 py-3">O que conferir</th>
+                <th className="px-4 py-3">Como ajustar</th>
+                <th className="px-6 py-3">Regra de segurança</th>
+              </tr>
+            </thead>
+            <tbody className="divide-y divide-[#E2E8F0]">
+              {MONTHLY_REVIEW_PLAN.map((item) => (
+                <tr key={item.layer} className="align-top hover:bg-[#F8FAFC]">
+                  <td className="whitespace-nowrap px-6 py-3 font-mono font-medium text-[#0F172A]">
+                    {item.layer}
+                  </td>
+                  <td className="px-4 py-3 text-[#475569]">{item.check}</td>
+                  <td className="px-4 py-3 text-[#475569]">{item.adjust}</td>
+                  <td className="px-6 py-3 text-[#0F172A]">{item.guardrail}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
       </section>
 
       {/* Tabela detalhada de Outcomes */}

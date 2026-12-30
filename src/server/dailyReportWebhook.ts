@@ -3,6 +3,7 @@ import type { DecisionRun, ProductDecision } from '../types/domain.ts';
 
 export interface DailyWebhookConfig {
   webhookUrl: string;
+  keyId?: string;
   signingSecret: string;
   timeoutMs?: number;
   maxRetries?: number;
@@ -11,6 +12,7 @@ export interface DailyWebhookConfig {
 export interface WebhookDeliveryRecord {
   eventId: string;
   runId: string;
+  keyId?: string;
   webhookUrl: string;
   delivered: boolean;
   status: number;
@@ -20,10 +22,16 @@ export interface WebhookDeliveryRecord {
   error?: string;
 }
 
-export function signHmacSha256(secret: string, timestamp: string, body: string): string {
+export function signHmacSha256(
+  secret: string,
+  timestamp: string,
+  body: string,
+  keyId?: string,
+): string {
+  const payload = keyId ? `${keyId}.${timestamp}.${body}` : `${timestamp}.${body}`;
   return crypto
     .createHmac('sha256', secret)
-    .update(`${timestamp}.${body}`, 'utf8')
+    .update(payload, 'utf8')
     .digest('hex');
 }
 
@@ -139,21 +147,26 @@ export async function dispatchDailyReportWebhook(
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
     attempts = attempt + 1;
     const timestamp = String(Math.floor(Date.now() / 1000));
-    const signature = signHmacSha256(config.signingSecret, timestamp, rawBody);
+    const signature = signHmacSha256(config.signingSecret, timestamp, rawBody, config.keyId);
     lastSignature = `sha256=${signature.slice(0, 16)}...`;
 
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
+      const headers: Record<string, string> = {
+        'Content-Type': 'application/json',
+        'X-Webhook-Event-Id': eventId,
+        'X-Webhook-Timestamp': timestamp,
+        'X-Webhook-Signature': `sha256=${signature}`,
+      };
+      if (config.keyId) {
+        headers['X-Webhook-Key-Id'] = config.keyId;
+      }
+
       const response = await fetch(safeUrl.toString(), {
         method: 'POST',
-        headers: {
-          'Content-Type': 'application/json',
-          'X-Webhook-Event-Id': eventId,
-          'X-Webhook-Timestamp': timestamp,
-          'X-Webhook-Signature': `sha256=${signature}`,
-        },
+        headers,
         body: rawBody,
         signal: controller.signal,
         redirect: 'error',
@@ -164,6 +177,7 @@ export async function dispatchDailyReportWebhook(
         return {
           eventId,
           runId: params.run.id,
+          keyId: config.keyId,
           webhookUrl: `${safeUrl.origin}${safeUrl.pathname}`,
           delivered: true,
           status: response.status,
@@ -192,6 +206,7 @@ export async function dispatchDailyReportWebhook(
   return {
     eventId,
     runId: params.run.id,
+    keyId: config.keyId,
     webhookUrl: `${safeUrl.origin}${safeUrl.pathname}`,
     delivered: false,
     status: lastStatus,

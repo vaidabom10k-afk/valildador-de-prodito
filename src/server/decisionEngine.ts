@@ -286,3 +286,130 @@ export function clampBudgetCandidate(
   const safeCap = Math.max(snapshot.max_cpa * 5, 30);
   return roundNum(Math.min(candidate ?? safeCap, safeCap), 2);
 }
+
+export interface EvaluatedDecisionOutcome {
+  snapshot: MathSnapshot;
+  guardrails: GuardrailResult;
+  allowedActions: ActionType[];
+  actionType: ActionType;
+  proposedPrice: number | null;
+  proposedAdBudget: number | null;
+  rationaleText: string;
+  confidenceScore: number;
+  llmCalled: boolean;
+}
+
+export async function evaluateProductDecisionWithLlm(params: {
+  product: Product;
+  metrics: DailyMetric[];
+  cost: CostProfile | null;
+  dailyFixedOverhead?: number;
+  diagnostics?: OutcomeDiagnostic[];
+  llm: LlmClient;
+}): Promise<EvaluatedDecisionOutcome> {
+  const snapshot = computeMathSnapshot(
+    params.metrics,
+    params.cost,
+    params.dailyFixedOverhead ?? 0,
+  );
+  const guardrails = evaluateGuardrails(params.metrics, params.cost, snapshot);
+  const allowedActions = buildAllowedActions(snapshot);
+
+  if (guardrails.forcedAction) {
+    return {
+      snapshot,
+      guardrails,
+      allowedActions,
+      actionType: guardrails.forcedAction,
+      proposedPrice: null,
+      proposedAdBudget: guardrails.forcedAction === 'pause_ads_guardrail' ? 0 : null,
+      rationaleText:
+        guardrails.forcedAction === 'pause_ads_guardrail'
+          ? `Guardrail acionado: pausa recomendada de anúncios (${guardrails.reasons.join(', ')}).`
+          : `Decisão bloqueada por dados incompletos ou falta de histórico/custo (${guardrails.reasons.join(', ')}).`,
+      confidenceScore: 1,
+      llmCalled: false,
+    };
+  }
+
+  let rawOut: unknown;
+  try {
+    rawOut = await params.llm.decide({
+      productId: params.product.id,
+      externalSkuId: params.product.externalSkuId,
+      productTitle: params.product.title,
+      phase: params.product.lifecyclePhase,
+      autonomyMode: params.product.autonomyMode,
+      allowedActions,
+      snapshot,
+      guardrailReasons: guardrails.reasons,
+      diagnostics: params.diagnostics ?? [],
+    });
+  } catch {
+    return {
+      snapshot,
+      guardrails,
+      allowedActions,
+      actionType: 'hold_price',
+      proposedPrice: null,
+      proposedAdBudget: null,
+      rationaleText: 'Fallback determinístico: falha na camada estratégica, preço mantido por segurança.',
+      confidenceScore: 0.5,
+      llmCalled: true,
+    };
+  }
+
+  const parsed = LlmDecisionSchema.safeParse(rawOut);
+  if (!parsed.success) {
+    return {
+      snapshot,
+      guardrails,
+      allowedActions,
+      actionType: 'hold_price',
+      proposedPrice: null,
+      proposedAdBudget: null,
+      rationaleText: 'Fallback determinístico: resposta fora do contrato JSON, ação revertida para hold_price.',
+      confidenceScore: 0.5,
+      llmCalled: true,
+    };
+  }
+
+  const candidate = parsed.data;
+  if (!allowedActions.includes(candidate.action_type)) {
+    return {
+      snapshot,
+      guardrails,
+      allowedActions,
+      actionType: 'hold_price',
+      proposedPrice: null,
+      proposedAdBudget: null,
+      rationaleText: `Ação ${candidate.action_type} fora da allowlist determinística; revertida para hold_price.`,
+      confidenceScore: Math.min(candidate.confidence_score, 0.6),
+      llmCalled: true,
+    };
+  }
+
+  const proposedPrice =
+    candidate.action_type === 'test_price_increase' || candidate.action_type === 'cap_price'
+      ? clampPriceCandidate(candidate.proposed_price, snapshot)
+      : null;
+
+  const proposedAdBudget =
+    candidate.action_type === 'recommend_ads_test'
+      ? clampBudgetCandidate(candidate.proposed_ad_budget, snapshot)
+      : candidate.action_type === 'pause_ads_guardrail'
+        ? 0
+        : null;
+
+  return {
+    snapshot,
+    guardrails,
+    allowedActions,
+    actionType: candidate.action_type,
+    proposedPrice,
+    proposedAdBudget,
+    rationaleText: candidate.rationale_text,
+    confidenceScore: candidate.confidence_score,
+    llmCalled: true,
+  };
+}

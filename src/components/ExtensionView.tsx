@@ -7,18 +7,17 @@ import {
   Database,
   Download,
   FileSpreadsheet,
-  KeyRound,
   Lock,
   Play,
-  RefreshCw,
   Save,
   ShieldCheck,
-  Trash2,
   Upload,
 } from 'lucide-react';
 import type { ExtensionToken, TenantStateBundle, UserProfile } from '../types/domain.ts';
 import { authFetch } from '../lib/firebase.ts';
 import { formatDateTime, formatPercent } from '../lib/format.ts';
+import { ExtensionTokenManager } from './ExtensionTokenManager.tsx';
+import { ConnectorHealthPanel } from './ConnectorHealthPanel.tsx';
 
 export interface ContractSelfTestResult {
   idempotencyKey: string;
@@ -111,12 +110,65 @@ interface WebhookDelivery {
   error?: string;
 }
 
+interface WebhookFailureAlertState {
+  severity: 'ok' | 'degraded' | 'critical';
+  code: string;
+  consecutiveFailures: number;
+  failureRateLast10: number;
+  lastError: string | null;
+  lastStatus: number | null;
+  summary: string;
+  recommendedAction: string;
+}
+
 interface WebhookTestPreview {
   mode: 'signed_preview' | 'live_dispatch';
   headers?: Record<string, string>;
   payload?: Record<string, unknown>;
   delivery?: WebhookDelivery | null;
+  failureAlert?: WebhookFailureAlertState | null;
 }
+
+const CLOUD_RUN_STAGING_CMD = `PROJECT_ID="seu-projeto-staging"
+REGION="southamerica-east1"
+IMAGE="southamerica-east1-docker.pkg.dev/\${PROJECT_ID}/tts-repo/validator:staging"
+
+gcloud builds submit --tag "\${IMAGE}" --project "\${PROJECT_ID}"
+
+gcloud run deploy tts-validator-api \\
+  --image "\${IMAGE}" --region "\${REGION}" --project "\${PROJECT_ID}" \\
+  --no-allow-unauthenticated --min-instances 0 --max-instances 3 \\
+  --concurrency 40 --timeout 30 \\
+  --set-env-vars "NODE_ENV=staging,ENGINE_WINDOW_DAYS=14" \\
+  --set-secrets "DATABASE_URL=tts-db-url-staging:latest,GEMINI_API_KEY=gemini-key-staging:latest,WEBHOOK_SIGNING_SECRET=webhook-secret-staging:latest"`;
+
+const GO_LIVE_CHECKLIST_ITEMS = [
+  {
+    id: 'db_rls',
+    label: 'Banco e RLS',
+    detail: 'Migrações 001–004 aplicadas; FORCE ROW LEVEL SECURITY testado entre dois tenant_id (tests/rls_isolation.sql).',
+  },
+  {
+    id: 'secrets_tokens',
+    label: 'Segredos e tokens',
+    detail: 'DATABASE_URL, GEMINI_API_KEY e WEBHOOK_SIGNING_SECRET via Secret Manager; rotação com grace_until e token_audit_log.',
+  },
+  {
+    id: 'cloudrun_reaper',
+    label: 'Cloud Run e filas',
+    detail: 'Rate limits sensíveis ativos (5/h rotação, 30/m aprovação), jobs diários agendados e reaper de fila travada (15 min).',
+  },
+  {
+    id: 'extension_mv3',
+    label: 'Extensão MV3 e CSV',
+    detail: 'Pacote MV3 validado com backoff em 429/5xx, parada imediata em 401/403 e importador CSV pronto como contingência.',
+  },
+  {
+    id: 'rollback_killswitch',
+    label: 'Rollback e Kill Switch',
+    detail: 'POST /v1/executions/:executionId/rollback testado e chave recommend_only pronta para pausar autonomia em segundos.',
+  },
+];
 
 interface ExtensionViewProps {
   bundle: TenantStateBundle;
@@ -185,12 +237,6 @@ export function ExtensionView({
     String(bundle.profile.dailyFixedOverhead),
   );
 
-  const [tokenLabel, setTokenLabel] = useState('Chrome Operação Principal');
-  const [graceHours, setGraceHours] = useState('24');
-  const [expiresInDays, setExpiresInDays] = useState('90');
-  const [revokeImmediately, setRevokeImmediately] = useState(false);
-  const [newlyCreatedSecret, setNewlyCreatedSecret] = useState<string | null>(null);
-  const [rotationNotice, setRotationNotice] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [selfTestResult, setSelfTestResult] = useState<ContractSelfTestResult | null>(null);
   const [smokeResult, setSmokeResult] = useState<SmokeE2EResult | null>(null);
@@ -318,6 +364,10 @@ export function ExtensionView({
   const [webhookUrl, setWebhookUrl] = useState('');
   const [webhookEnabled, setWebhookEnabled] = useState(true);
   const [webhookHasSecret, setWebhookHasSecret] = useState(false);
+  const [webhookPrevGrace, setWebhookPrevGrace] = useState<string | null>(null);
+  const [webhookFailureAlert, setWebhookFailureAlert] = useState<WebhookFailureAlertState | null>(
+    null,
+  );
   const [webhookDeliveries, setWebhookDeliveries] = useState<WebhookDelivery[]>([]);
   const [newWebhookSecret, setNewWebhookSecret] = useState<string | null>(null);
   const [webhookBusy, setWebhookBusy] = useState<'save' | 'test' | null>(null);
@@ -325,6 +375,49 @@ export function ExtensionView({
     null,
   );
   const [webhookPreview, setWebhookPreview] = useState<WebhookTestPreview | null>(null);
+  const [reapBusy, setReapBusy] = useState(false);
+  const [reapResult, setReapResult] = useState<{
+    reaped: number;
+    requeued: number;
+    failed: number;
+  } | null>(null);
+  const [goLiveChecks, setGoLiveChecks] = useState<Record<string, boolean>>(() => {
+    try {
+      const raw = localStorage.getItem('tts_golive_checklist_v1');
+      return raw ? (JSON.parse(raw) as Record<string, boolean>) : {};
+    } catch {
+      return {};
+    }
+  });
+
+  const toggleGoLiveCheck = (id: string) => {
+    setGoLiveChecks((prev) => {
+      const next = { ...prev, [id]: !prev[id] };
+      try {
+        localStorage.setItem('tts_golive_checklist_v1', JSON.stringify(next));
+      } catch {
+        // storage unavailable
+      }
+      return next;
+    });
+  };
+
+  const handleRunStuckReaper = async () => {
+    setReapBusy(true);
+    try {
+      const res = await authFetch('/api/ops/reap-stuck', { method: 'POST' });
+      const data = await res.json();
+      if (res.ok) {
+        setReapResult({
+          reaped: Number(data.reaped ?? 0),
+          requeued: Number(data.requeued ?? 0),
+          failed: Number(data.failed ?? 0),
+        });
+      }
+    } finally {
+      setReapBusy(false);
+    }
+  };
 
   useEffect(() => {
     let active = true;
@@ -336,11 +429,15 @@ export function ExtensionView({
           webhookUrl: string;
           enabled: boolean;
           hasSecret: boolean;
+          previousSecretGraceUntil?: string | null;
+          failureAlert?: WebhookFailureAlertState | null;
           deliveries: WebhookDelivery[];
         };
         setWebhookUrl(data.webhookUrl || '');
         setWebhookEnabled(Boolean(data.enabled));
         setWebhookHasSecret(Boolean(data.hasSecret));
+        setWebhookPrevGrace(data.previousSecretGraceUntil ?? null);
+        setWebhookFailureAlert(data.failureAlert ?? null);
         setWebhookDeliveries(data.deliveries ?? []);
       } catch {
         // silencioso no carregamento inicial
@@ -368,15 +465,21 @@ export function ExtensionView({
       setWebhookUrl(data.webhookUrl ?? '');
       setWebhookEnabled(Boolean(data.enabled));
       setWebhookHasSecret(Boolean(data.hasSecret));
+      setWebhookPrevGrace(data.previousSecretGraceUntil ?? null);
+      if (data.failureAlert) {
+        setWebhookFailureAlert(data.failureAlert as WebhookFailureAlertState);
+      }
       setWebhookDeliveries(data.deliveries ?? []);
       if (data.newSigningSecret) {
         setNewWebhookSecret(String(data.newSigningSecret));
       }
       setWebhookFeedback({
         tone: 'ok',
-        text: data.configured
-          ? 'Webhook diário HTTPS salvo com assinatura HMAC-SHA256.'
-          : 'Webhook diário desativado.',
+        text: rotateSecret
+          ? 'Segredo HMAC-SHA256 rotacionado com janela de graça de 24h para o segredo anterior.'
+          : data.configured
+            ? 'Webhook diário HTTPS salvo com assinatura HMAC-SHA256.'
+            : 'Webhook diário desativado.',
       });
     } catch (err) {
       setWebhookFeedback({
@@ -398,6 +501,9 @@ export function ExtensionView({
       setWebhookPreview(data as WebhookTestPreview);
       if (Array.isArray(data.deliveries)) {
         setWebhookDeliveries(data.deliveries);
+      }
+      if (data.failureAlert) {
+        setWebhookFailureAlert(data.failureAlert as WebhookFailureAlertState);
       }
       if (data.mode === 'signed_preview') {
         setWebhookFeedback({
@@ -447,35 +553,6 @@ export function ExtensionView({
       timezone: timezone.trim(),
       dailyFixedOverhead: Math.max(0, Number(dailyFixedOverhead) || 0),
     });
-  };
-
-  const handleGenerateToken = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const res = await onCreateToken(tokenLabel.trim() || 'Chrome MV3');
-    if (res) {
-      setNewlyCreatedSecret(res.rawBearerToken);
-      setRotationNotice(null);
-      setTokenLabel('Chrome Operação Principal');
-    }
-  };
-
-  const handleRotateTokens = async () => {
-    const parsedGrace = Math.min(168, Math.max(0, Math.round(Number(graceHours) || 0)));
-    const parsedExpires = Math.min(365, Math.max(1, Math.round(Number(expiresInDays) || 90)));
-    const res = await onRotateTokens({
-      graceHours: parsedGrace,
-      expiresInDays: parsedExpires,
-      revokePreviousImmediately: revokeImmediately,
-      label: tokenLabel.trim() || undefined,
-    });
-    if (res) {
-      setNewlyCreatedSecret(res.rawBearerToken);
-      setRotationNotice(
-        res.graceUntil
-          ? `Tokens anteriores permanecem válidos até ${formatDateTime(res.graceUntil)} (janela de graça). Novo token expira em ${formatDateTime(res.expiresAt)}.`
-          : `Tokens anteriores revogados imediatamente. Novo token expira em ${formatDateTime(res.expiresAt)}.`,
-      );
-    }
   };
 
   const handleRunSelfTest = async () => {
@@ -683,197 +760,15 @@ export function ExtensionView({
         </section>
       </div>
 
-      {/* Console de Tokens Revogáveis */}
-      <section className="rounded-lg border border-[#E2E8F0] bg-white">
-        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
-          <div>
-            <h2 className="text-base font-semibold text-[#0F172A]">
-              Tokens Bearer Revogáveis (Armazenados em Hash SHA-256)
-            </h2>
-            <p className="mt-0.5 text-xs text-[#64748B]">
-              Cada token fica vinculado ao seu <span className="font-mono">tenant_id</span> e{' '}
-              <span className="font-mono">shop_id</span>. Revogue imediatamente se trocar de máquina.
-            </p>
-          </div>
-
-          <form onSubmit={(e) => void handleGenerateToken(e)} className="flex items-center gap-2">
-            <input
-              type="text"
-              value={tokenLabel}
-              onChange={(e) => setTokenLabel(e.target.value)}
-              placeholder="Rótulo do dispositivo"
-              className="rounded-md border border-[#CBD5E1] px-3 py-2 text-xs text-[#0F172A] focus:border-[#1D4ED8] focus:outline-none"
-            />
-            <button
-              type="submit"
-              disabled={busyAction === 'create_token'}
-              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md bg-[#1D4ED8] px-3.5 py-2 text-xs font-medium text-white hover:bg-[#1E40AF] disabled:opacity-50"
-            >
-              <KeyRound className="h-3.5 w-3.5" />
-              Gerar novo token
-            </button>
-          </form>
-        </div>
-
-        {/* Barra de Rotação Segura com Janela de Graça */}
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-6 py-3">
-          <div className="flex flex-wrap items-center gap-3 text-xs text-[#475569]">
-            <span className="font-medium text-[#0F172A]">
-              Rotação controlada (<span className="font-mono">POST /v1/shops/{bundle.profile.shopId}/extension-tokens/rotate</span>):
-            </span>
-            <label className="inline-flex items-center gap-1.5">
-              <span>Graça (h)</span>
-              <input
-                type="number"
-                min={0}
-                max={168}
-                value={graceHours}
-                onChange={(e) => setGraceHours(e.target.value)}
-                disabled={revokeImmediately}
-                className="w-16 rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs text-[#0F172A] disabled:opacity-50"
-              />
-            </label>
-            <label className="inline-flex items-center gap-1.5">
-              <span>Validade (dias)</span>
-              <input
-                type="number"
-                min={1}
-                max={365}
-                value={expiresInDays}
-                onChange={(e) => setExpiresInDays(e.target.value)}
-                className="w-16 rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs text-[#0F172A]"
-              />
-            </label>
-            <label className="inline-flex items-center gap-1.5 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={revokeImmediately}
-                onChange={(e) => setRevokeImmediately(e.target.checked)}
-                className="rounded border-[#CBD5E1]"
-              />
-              <span>Revogar anteriores imediatamente</span>
-            </label>
-          </div>
-          <button
-            type="button"
-            onClick={() => void handleRotateTokens()}
-            disabled={busyAction === 'rotate_tokens'}
-            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50"
-          >
-            <RefreshCw className="h-3.5 w-3.5 text-[#1D4ED8]" />
-            {busyAction === 'rotate_tokens' ? 'Rotacionando...' : 'Rotacionar tokens'}
-          </button>
-        </div>
-
-        {newlyCreatedSecret && (
-          <div className="border-b border-[#BBF7D0] bg-[#F0FDF4] px-6 py-4">
-            <div className="flex flex-wrap items-center justify-between gap-3">
-              <div>
-                <p className="text-xs font-semibold text-[#166534]">
-                  Token gerado — copie agora (este segredo não será exibido novamente)
-                </p>
-                <p className="mt-1 font-mono text-xs break-all text-[#14532D]">
-                  {newlyCreatedSecret}
-                </p>
-                {rotationNotice && (
-                  <p className="mt-1 text-[11px] text-[#15803D]">{rotationNotice}</p>
-                )}
-              </div>
-              <button
-                type="button"
-                onClick={() => void copyText('new_secret', newlyCreatedSecret)}
-                className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#86EFAC] bg-white px-3 py-1.5 text-xs font-medium text-[#166534] hover:bg-[#DCFCE7]"
-              >
-                {copiedField === 'new_secret' ? (
-                  <Check className="h-3.5 w-3.5" />
-                ) : (
-                  <Copy className="h-3.5 w-3.5" />
-                )}
-                Copiar segredo
-              </button>
-            </div>
-          </div>
-        )}
-
-        {bundle.extensionTokens.length === 0 ? (
-          <div className="px-6 py-8 text-center text-sm text-[#64748B]">
-            Nenhum token ativo gerado. Crie um token acima para autenticar sua extensão Chrome.
-          </div>
-        ) : (
-          <div className="overflow-x-auto">
-            <table className="w-full text-left text-xs">
-              <thead>
-                <tr className="border-b border-[#E2E8F0] bg-[#F8FAFC] font-medium text-[#64748B]">
-                  <th className="px-6 py-3">Rótulo</th>
-                  <th className="px-4 py-3">Prefixo</th>
-                  <th className="px-4 py-3">Shop Scope</th>
-                  <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Janela de graça / Validade</th>
-                  <th className="px-4 py-3">Último uso</th>
-                  <th className="px-6 py-3 text-right">Ação</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E2E8F0]">
-                {bundle.extensionTokens.map((tok) => {
-                  const nowMs = Date.now();
-                  const isRevoked = Boolean(tok.revokedAt);
-                  const isGraceExpired = Boolean(tok.graceUntil && Date.parse(tok.graceUntil) <= nowMs);
-                  const isExpired = Boolean(tok.expiresAt && Date.parse(tok.expiresAt) <= nowMs);
-                  const inGrace = Boolean(tok.graceUntil && !isRevoked && !isGraceExpired);
-                  const statusLabel = isRevoked
-                    ? 'Revogado'
-                    : isGraceExpired || isExpired
-                      ? 'Expirado'
-                      : inGrace
-                        ? 'Em graça'
-                        : 'Ativo';
-                  const statusClass =
-                    isRevoked || isGraceExpired || isExpired
-                      ? 'text-[#DC2626]'
-                      : inGrace
-                        ? 'text-[#D97706]'
-                        : 'text-[#16A34A]';
-                  return (
-                    <tr key={tok.id} className="hover:bg-[#F8FAFC]">
-                      <td className="px-6 py-3 font-medium text-[#0F172A]">{tok.label}</td>
-                      <td className="px-4 py-3 font-mono text-[#475569]">{tok.tokenPrefix}</td>
-                      <td className="px-4 py-3 font-mono text-[#475569]">{tok.shopId}</td>
-                      <td className="px-4 py-3 font-medium">
-                        <span className={statusClass}>{statusLabel}</span>
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-[#64748B]">
-                        {tok.graceUntil
-                          ? `Graça até ${formatDateTime(tok.graceUntil)}`
-                          : tok.expiresAt
-                            ? `Expira ${formatDateTime(tok.expiresAt)}`
-                            : formatDateTime(tok.createdAt)}
-                      </td>
-                      <td className="px-4 py-3 font-mono tabular-nums text-[#64748B]">
-                        {formatDateTime(tok.lastUsedAt)}
-                      </td>
-                      <td className="px-6 py-3 text-right">
-                        {!isRevoked ? (
-                          <button
-                            type="button"
-                            onClick={() => void onRevokeToken(tok.id)}
-                            disabled={busyAction === `revoke_${tok.id}`}
-                            className="inline-flex shrink-0 items-center gap-1 whitespace-nowrap text-xs font-medium text-[#DC2626] hover:underline disabled:opacity-50"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Revogar
-                          </button>
-                        ) : (
-                          <span className="text-[#94A3B8]">—</span>
-                        )}
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+      {/* Console de Gestão de Tokens MV3 */}
+      <ExtensionTokenManager
+        shopId={bundle.profile.shopId}
+        tokens={bundle.extensionTokens}
+        busyAction={busyAction}
+        onCreateToken={onCreateToken}
+        onRotateTokens={onRotateTokens}
+        onRevokeToken={onRevokeToken}
+      />
 
       {/* Auto-teste real do Contrato v1.0.0 */}
       <section className="rounded-lg border border-[#E2E8F0] bg-white">
@@ -1042,6 +937,11 @@ export function ExtensionView({
         </div>
       </section>
 
+      {/* Painel Consolidado de Saúde de Conectores & Reconciliação */}
+      <ConnectorHealthPanel
+        refreshKey={bundle.dailyMetrics.length + webhookDeliveries.length}
+      />
+
       {/* Alerta Diário via Webhook (HMAC-SHA256 + Retry) */}
       <section className="rounded-lg border border-[#E2E8F0] bg-white">
         <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
@@ -1072,6 +972,34 @@ export function ExtensionView({
         </div>
 
         <div className="space-y-5 p-6">
+          {webhookFailureAlert && webhookFailureAlert.severity !== 'ok' && (
+            <div
+              role="alert"
+              className={`rounded-md border px-4 py-3 text-xs ${
+                webhookFailureAlert.severity === 'critical'
+                  ? 'border-[#FCA5A5] bg-[#FEF2F2] text-[#991B1B]'
+                  : 'border-[#FCD34D] bg-[#FFFBEB] text-[#92400E]'
+              }`}
+            >
+              <p className="font-semibold">
+                Alerta de Falha de Webhook ({webhookFailureAlert.severity === 'critical' ? 'Crítico' : 'Degradado'}):{' '}
+                {webhookFailureAlert.summary}
+              </p>
+              <p className="mt-1 opacity-90">{webhookFailureAlert.recommendedAction}</p>
+            </div>
+          )}
+
+          <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-4 py-2.5 text-[11px] text-[#475569]">
+            <strong className="text-[#0F172A]">Política de rotação HMAC (Dual-Secret):</strong>{' '}
+            rotação recomendada a cada 90 dias com janela de graça de 24h para o segredo anterior e
+            rejeição anti-replay fora de 5 minutos.
+            {webhookPrevGrace && (
+              <span className="ml-2 font-mono font-medium text-[#1D4ED8]">
+                Segredo anterior em graça até {formatDateTime(webhookPrevGrace)}.
+              </span>
+            )}
+          </div>
+
           <div className="grid grid-cols-1 gap-4 md:grid-cols-12">
             <div className="md:col-span-7">
               <label className="block text-xs font-medium text-[#475569]">
@@ -1436,6 +1364,95 @@ export function ExtensionView({
           <div className="lg:col-span-7">
             <pre className="overflow-x-auto rounded-md border border-[#E2E8F0] bg-[#0F172A] p-4 font-mono text-[11px] leading-relaxed text-[#E2E8F0]">
               {MULTI_TENANT_RLS_SQL}
+            </pre>
+          </div>
+        </div>
+      </section>
+
+      {/* Staging no Cloud Run, Checklist de Go-Live e Reaper de Fila Travada */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+          <div>
+            <h2 className="text-base font-semibold text-[#0F172A]">
+              Staging no Cloud Run, Checklist de Go-Live &amp; Recuperação de Fila Travada
+            </h2>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Comandos de staging (<span className="font-mono">deploy/cloudrun-staging.sh</span>),
+              checklist de promoção para produção e varredura manual de execuções presas em{' '}
+              <span className="font-mono">in_flight &gt; 15 min</span>.
+            </p>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              onClick={() => void handleRunStuckReaper()}
+              disabled={reapBusy}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC] disabled:opacity-50"
+            >
+              <Play className="h-3.5 w-3.5 text-[#1D4ED8]" />
+              {reapBusy ? 'Verificando fila...' : 'Executar reaper (in_flight > 15m)'}
+            </button>
+            <button
+              type="button"
+              onClick={() => void copyText('cloudrun_cmd', CLOUD_RUN_STAGING_CMD)}
+              className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#E2E8F0] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+            >
+              {copiedField === 'cloudrun_cmd' ? (
+                <Check className="h-3.5 w-3.5 text-[#16A34A]" />
+              ) : (
+                <Copy className="h-3.5 w-3.5" />
+              )}
+              Copiar deploy Cloud Run
+            </button>
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
+          <div className="space-y-3 lg:col-span-6">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-[#0F172A]">Checklist enxuto de Go-Live</span>
+              <span className="font-mono text-[#64748B]">
+                {GO_LIVE_CHECKLIST_ITEMS.filter((i) => goLiveChecks[i.id]).length}/
+                {GO_LIVE_CHECKLIST_ITEMS.length} concluído(s)
+              </span>
+            </div>
+            <div className="space-y-2">
+              {GO_LIVE_CHECKLIST_ITEMS.map((item) => {
+                const checked = Boolean(goLiveChecks[item.id]);
+                return (
+                  <label
+                    key={item.id}
+                    className={`flex cursor-pointer items-start gap-2.5 rounded-md border px-3 py-2.5 text-xs transition-colors ${
+                      checked
+                        ? 'border-[#BBF7D0] bg-[#F0FDF4]'
+                        : 'border-[#E2E8F0] bg-[#F8FAFC] hover:bg-white'
+                    }`}
+                  >
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      onChange={() => toggleGoLiveCheck(item.id)}
+                      className="mt-0.5 rounded border-[#CBD5E1] accent-[#16A34A]"
+                    />
+                    <span>
+                      <strong className="text-[#0F172A]">{item.label}:</strong>{' '}
+                      <span className="text-[#475569]">{item.detail}</span>
+                    </span>
+                  </label>
+                );
+              })}
+            </div>
+            {reapResult && (
+              <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] px-3 py-2 font-mono text-[11px] text-[#0F172A]">
+                Reaper concluído: {reapResult.reaped} travada(s) · {reapResult.requeued}{' '}
+                re-enfileirada(s) · {reapResult.failed} encerrada(s) como falha.
+              </div>
+            )}
+          </div>
+
+          <div className="lg:col-span-6">
+            <pre className="h-full overflow-x-auto rounded-md border border-[#E2E8F0] bg-[#0F172A] p-4 font-mono text-[11px] leading-relaxed text-[#E2E8F0]">
+              {CLOUD_RUN_STAGING_CMD}
             </pre>
           </div>
         </div>

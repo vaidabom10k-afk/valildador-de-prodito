@@ -33,9 +33,28 @@ export function makeSafeId(prefix: string): string {
   return `${prefix}_${crypto.randomUUID().replace(/-/g, '')}`;
 }
 
+export interface TokenAuditEvent {
+  id: string;
+  tenantId: string;
+  shopId: string;
+  tokenId: string;
+  tokenPrefix: string;
+  eventType:
+    | 'token_issued'
+    | 'token_rotated'
+    | 'grace_updated'
+    | 'token_revoked'
+    | 'token_expired_rejected';
+  actorId: string;
+  actorRole: 'system_worker' | 'operator' | 'admin';
+  metadata: Record<string, unknown>;
+  occurredAt: string;
+}
+
 export class OperationalStore {
   private tenants = new Map<string, TenantStateBundle>();
   private tokenHashIndex = new Map<string, { ownerId: string; tokenId: string }>();
+  private tokenAuditLogs = new Map<string, TokenAuditEvent[]>();
   private listeners = new Map<string, Set<SseListener>>();
 
   getOrCreateTenant(uid: string, email: string, displayName = ''): TenantStateBundle {
@@ -126,10 +145,34 @@ export class OperationalStore {
     const tok = bundle.extensionTokens.find((t) => t.id === tokenId);
     if (!tok) return null;
     const now = new Date().toISOString();
-    tok.revokedAt = now;
+    tok.revokedAt = tok.revokedAt ?? now;
     tok.updatedAt = now;
     this.tokenHashIndex.delete(tok.tokenHash);
     return tok;
+  }
+
+  recordTokenAuditEvent(
+    uid: string,
+    event: Omit<TokenAuditEvent, 'id' | 'occurredAt'> & { occurredAt?: string },
+  ): TokenAuditEvent {
+    const entry: TokenAuditEvent = {
+      ...event,
+      id: makeSafeId('taud'),
+      occurredAt: event.occurredAt ?? new Date().toISOString(),
+    };
+    const list = this.tokenAuditLogs.get(uid) ?? [];
+    list.unshift(entry);
+    if (list.length > 200) {
+      list.length = 200;
+    }
+    this.tokenAuditLogs.set(uid, list);
+    return entry;
+  }
+
+  getTokenAuditLogs(uid: string, shopId?: string): TokenAuditEvent[] {
+    const list = this.tokenAuditLogs.get(uid) ?? [];
+    if (!shopId) return list;
+    return list.filter((e) => e.shopId === shopId);
   }
 
   rotateShopTokens(
