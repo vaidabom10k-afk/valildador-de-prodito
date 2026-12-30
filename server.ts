@@ -38,6 +38,7 @@ import {
   type WebhookDeliveryRecord,
 } from './src/server/dailyReportWebhook.ts';
 import { importMetricsCsvFallback } from './src/server/csvMetricsImporter.ts';
+import { MockExternalConnectors } from './src/connectors/mockExternalConnectors.ts';
 import { makeSafeId, sha256Hex, store, timingSafeEqualHex } from './src/server/store.ts';
 import type {
   ActionType,
@@ -523,8 +524,10 @@ function enqueuePostCommitDecisionWorker(ownerId: string, metricDate: string, pr
   });
 }
 
+const externalConnectors = new MockExternalConnectors({ latencyMs: 120 });
+
 function enqueueAsyncExecution(ownerId: string, executionId: string) {
-  setTimeout(() => {
+  setTimeout(async () => {
     const bundle = store.getBundle(ownerId);
     if (!bundle) return;
     const exec = bundle.executions.find((e) => e.id === executionId);
@@ -549,37 +552,86 @@ function enqueueAsyncExecution(ownerId: string, executionId: string) {
       occurredAt: startIso,
     });
 
-    const finishIso = new Date().toISOString();
-    exec.status = 'succeeded';
-    exec.finishedAt = finishIso;
-    exec.updatedAt = finishIso;
-    exec.externalReferenceId = `ACK-${exec.id.slice(-8).toUpperCase()}`;
+    try {
+      let externalReferenceId = `ACK-${exec.id.slice(-8).toUpperCase()}`;
+      if (exec.executionChannel === 'tiktok_shop_api' && exec.targetPrice != null) {
+        const res = await externalConnectors.updateShopPrice({
+          productId: dec.productId,
+          targetPrice: exec.targetPrice,
+          idempotencyKey: exec.idempotencyKey,
+        });
+        externalReferenceId = res.externalReferenceId;
+      } else if (exec.executionChannel === 'ads_api') {
+        const res = await externalConnectors.updateAdsBudget({
+          productId: dec.productId,
+          actionType: exec.actionType,
+          targetAdBudget: exec.targetAdBudget,
+          idempotencyKey: exec.idempotencyKey,
+        });
+        externalReferenceId = res.externalReferenceId;
+      }
 
-    dec.executionStatus = 'executed';
-    dec.executedAt = finishIso;
-    dec.updatedAt = finishIso;
+      const finishIso = new Date().toISOString();
+      exec.status = 'succeeded';
+      exec.finishedAt = finishIso;
+      exec.updatedAt = finishIso;
+      exec.externalReferenceId = externalReferenceId;
 
-    const finishedLog = store.addAuditLog(ownerId, {
-      decisionId: dec.id,
-      executionId: exec.id,
-      eventType: 'execution_succeeded',
-      actorId: 'execution_worker',
-      actorRole: 'system_worker',
-      payloadSnapshot: {
-        external_reference_id: exec.externalReferenceId,
-        channel: exec.executionChannel,
-        target_price: exec.targetPrice,
-        target_ad_budget: exec.targetAdBudget,
-      },
-      occurredAt: finishIso,
-    });
+      dec.executionStatus = 'executed';
+      dec.executedAt = finishIso;
+      dec.updatedAt = finishIso;
 
-    store.emit(ownerId, 'execution_updated', {
-      decision: dec,
-      execution: exec,
-      auditLog: finishedLog,
-    });
-  }, 450);
+      const finishedLog = store.addAuditLog(ownerId, {
+        decisionId: dec.id,
+        executionId: exec.id,
+        eventType: 'execution_succeeded',
+        actorId: 'execution_worker',
+        actorRole: 'system_worker',
+        payloadSnapshot: {
+          external_reference_id: exec.externalReferenceId,
+          channel: exec.executionChannel,
+          target_price: exec.targetPrice,
+          target_ad_budget: exec.targetAdBudget,
+        },
+        occurredAt: finishIso,
+      });
+
+      store.emit(ownerId, 'execution_updated', {
+        decision: dec,
+        execution: exec,
+        auditLog: finishedLog,
+      });
+    } catch (err) {
+      const failIso = new Date().toISOString();
+      const errCode = err instanceof Error ? err.message.slice(0, 120) : 'external_connector_failed';
+      exec.status = 'failed';
+      exec.errorCode = errCode;
+      exec.finishedAt = failIso;
+      exec.updatedAt = failIso;
+
+      dec.executionStatus = 'failed';
+      dec.updatedAt = failIso;
+
+      const failedLog = store.addAuditLog(ownerId, {
+        decisionId: dec.id,
+        executionId: exec.id,
+        eventType: 'execution_failed',
+        actorId: 'execution_worker',
+        actorRole: 'system_worker',
+        payloadSnapshot: {
+          error_code: errCode,
+          channel: exec.executionChannel,
+        },
+        occurredAt: failIso,
+      });
+
+      store.emit(ownerId, 'execution_updated', {
+        decision: dec,
+        execution: exec,
+        auditLog: failedLog,
+      });
+    }
+  }, 250);
 }
 
 async function bootstrap() {
@@ -1378,7 +1430,7 @@ async function bootstrap() {
   app.post(
     '/v1/executions/:executionId/rollback',
     requireOperatorOrTokenAuth,
-    (req: RawBodyRequest, res: Response) => {
+    async (req: RawBodyRequest, res: Response) => {
       const uid = req.operatorUid!;
       const actorId = req.operatorActorId!;
       const executionId = String(req.params.executionId);
@@ -1404,6 +1456,7 @@ async function bootstrap() {
       }
 
       const now = new Date().toISOString();
+      const dec = bundle.decisions.find((d) => d.id === exec.decisionId);
       const reqLog = store.addAuditLog(uid, {
         decisionId: exec.decisionId,
         executionId: exec.id,
@@ -1419,6 +1472,13 @@ async function bootstrap() {
         occurredAt: now,
       });
 
+      const { rolledBackRef } = await externalConnectors.rollbackExecution({
+        channel: exec.executionChannel,
+        productId: dec?.productId ?? exec.decisionId,
+        previousPrice: exec.previousPrice,
+        previousAdBudget: exec.previousAdBudget,
+      });
+
       exec.status = 'rolled_back';
       exec.rolledBackAt = now;
       exec.rollbackReason = reasonText;
@@ -1431,6 +1491,7 @@ async function bootstrap() {
         actorId,
         actorRole: 'operator',
         payloadSnapshot: {
+          rolled_back_ref: rolledBackRef,
           restored_price: exec.previousPrice,
           restored_ad_budget: exec.previousAdBudget,
           reason: reasonText,
@@ -1441,8 +1502,70 @@ async function bootstrap() {
       res.status(202).json({
         execution_id: exec.id,
         status: 'rolled_back',
+        rolled_back_ref: rolledBackRef,
         execution: exec,
         auditLogs: [reqLog, doneLog],
+      });
+    },
+  );
+
+  // =========================================================================
+  // 2E. ROTAÇÃO DE TOKENS DA EXTENSÃO — POST /v1/shops/:shopId/extension-tokens/rotate
+  // =========================================================================
+  const RotateTokenBodySchema = z.object({
+    grace_hours: z.number().int().min(0).max(168).default(24),
+    expires_in_days: z.number().int().min(1).max(365).default(90),
+    revoke_previous_immediately: z.boolean().default(false),
+    label: z.string().min(1).max(120).optional(),
+  });
+
+  app.post(
+    '/v1/shops/:shopId/extension-tokens/rotate',
+    requireFirebaseAuth,
+    (req: RawBodyRequest, res: Response) => {
+      const uid = req.user!.uid;
+      const bundle = store.getBundle(uid);
+      if (!bundle) {
+        res.status(403).json({ error: 'tenant_not_initialized' });
+        return;
+      }
+
+      const shopId = String(req.params.shopId ?? '').trim();
+      if (!/^[a-zA-Z0-9_-]{1,128}$/.test(shopId) || shopId !== bundle.profile.shopId) {
+        res.status(403).json({ error: 'shop_scope_mismatch' });
+        return;
+      }
+
+      const parsed = RotateTokenBodySchema.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        res.status(422).json({ error: 'invalid_body', issues: parsed.error.issues });
+        return;
+      }
+
+      const rotated = store.rotateShopTokens(uid, shopId, {
+        graceHours: parsed.data.grace_hours,
+        expiresInDays: parsed.data.expires_in_days,
+        revokePreviousImmediately: parsed.data.revoke_previous_immediately,
+        label: parsed.data.label,
+      });
+
+      if (!rotated) {
+        res.status(500).json({ error: 'internal_token_rotation_error' });
+        return;
+      }
+
+      // O segredo bruto é exibido apenas uma vez na resposta de rotação
+      res.status(201).json({
+        token_id: rotated.newToken.id,
+        tenant_id: bundle.profile.tenantId,
+        shop_id: shopId,
+        token_prefix: rotated.newToken.tokenPrefix,
+        bearer_token: rotated.rawSecret,
+        scope: rotated.newToken.scope ?? 'ingest:write',
+        grace_until: rotated.graceUntil,
+        expires_at: rotated.expiresAt,
+        token: rotated.newToken,
+        updatedPreviousTokens: rotated.updatedPreviousTokens,
       });
     },
   );

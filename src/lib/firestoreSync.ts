@@ -524,6 +524,9 @@ export async function persistExtensionTokenCreate(uid: string, t: ExtensionToken
       label: t.label.slice(0, 120),
       tokenHash: t.tokenHash,
       tokenPrefix: t.tokenPrefix.slice(0, 24),
+      scope: (t.scope ?? 'ingest:write').slice(0, 64),
+      graceUntil: t.graceUntil ?? null,
+      expiresAt: t.expiresAt ?? null,
       revokedAt: t.revokedAt,
       lastUsedAt: t.lastUsedAt,
       createdAt: serverTimestamp(),
@@ -539,6 +542,22 @@ export async function persistExtensionTokenRevoke(uid: string, tokenId: string, 
   try {
     await updateDoc(doc(db, 'users', uid, 'extensionTokens', tokenId), {
       revokedAt,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function persistExtensionTokenGraceUpdate(
+  uid: string,
+  tokenId: string,
+  graceUntil: string,
+) {
+  const path = `users/${uid}/extensionTokens/${tokenId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'extensionTokens', tokenId), {
+      graceUntil,
       updatedAt: serverTimestamp(),
     });
   } catch (error) {

@@ -259,6 +259,9 @@ export interface ExtensionToken {
   label: string;
   tokenHash: string;
   tokenPrefix: string;
+  scope?: string;
+  graceUntil?: string | null;
+  expiresAt?: string | null;
   revokedAt: string | null;
   lastUsedAt: string | null;
   createdAt: string;

@@ -324,8 +324,8 @@ service cloud.firestore {
         ]) &&
         data.keys().hasOnly([
           'ownerId', 'tenantId', 'shopId', 'label',
-          'tokenHash', 'tokenPrefix', 'revokedAt', 'lastUsedAt',
-          'createdAt', 'updatedAt'
+          'tokenHash', 'tokenPrefix', 'scope', 'graceUntil', 'expiresAt',
+          'revokedAt', 'lastUsedAt', 'createdAt', 'updatedAt'
         ]) &&
         data.ownerId == userId &&
         isValidId(data.ownerId) &&
@@ -334,6 +334,9 @@ service cloud.firestore {
         isBoundedString(data.label, 1, 120) &&
         isBoundedString(data.tokenHash, 64, 64) &&
         isBoundedString(data.tokenPrefix, 6, 24) &&
+        isOptionalBoundedString(data, 'scope', 64) &&
+        isOptionalBoundedString(data, 'graceUntil', 64) &&
+        isOptionalBoundedString(data, 'expiresAt', 64) &&
         isOptionalBoundedString(data, 'revokedAt', 64) &&
         isOptionalBoundedString(data, 'lastUsedAt', 64) &&
         data.createdAt is timestamp &&
@@ -604,7 +607,7 @@ service cloud.firestore {
           incoming().tokenHash == existing().tokenHash &&
           incoming().createdAt == existing().createdAt &&
           incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'lastUsedAt', 'updatedAt']);
+          incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'graceUntil', 'lastUsedAt', 'updatedAt']);
         allow delete: if false;
       }
 

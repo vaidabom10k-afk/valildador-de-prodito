@@ -132,11 +132,92 @@ export class OperationalStore {
     return tok;
   }
 
-  verifyExtensionBearer(rawToken: string): {
+  rotateShopTokens(
+    uid: string,
+    shopId: string,
+    options: {
+      graceHours: number;
+      expiresInDays: number;
+      revokePreviousImmediately: boolean;
+      label?: string;
+      nowMs?: number;
+    },
+  ): {
+    newToken: ExtensionToken;
+    updatedPreviousTokens: ExtensionToken[];
+    rawSecret: string;
+    graceUntil: string | null;
+    expiresAt: string;
+  } | null {
+    const bundle = this.tenants.get(uid);
+    if (!bundle) return null;
+
+    const nowMs = options.nowMs ?? Date.now();
+    const nowIso = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + options.expiresInDays * 86_400_000).toISOString();
+    const graceUntilIso = new Date(nowMs + options.graceHours * 3_600_000).toISOString();
+
+    const updatedPreviousTokens: ExtensionToken[] = [];
+    for (const prev of bundle.extensionTokens) {
+      if (prev.tenantId !== bundle.profile.tenantId || prev.shopId !== shopId || prev.revokedAt) {
+        continue;
+      }
+      if (options.revokePreviousImmediately) {
+        prev.revokedAt = nowIso;
+        prev.updatedAt = nowIso;
+        this.tokenHashIndex.delete(prev.tokenHash);
+      } else {
+        const existingGraceMs = prev.graceUntil ? Date.parse(prev.graceUntil) : Number.POSITIVE_INFINITY;
+        const candidateGraceMs = Date.parse(graceUntilIso);
+        const effectiveGraceIso =
+          existingGraceMs < candidateGraceMs ? prev.graceUntil! : graceUntilIso;
+        prev.graceUntil = effectiveGraceIso;
+        prev.updatedAt = nowIso;
+      }
+      updatedPreviousTokens.push(prev);
+    }
+
+    const rawSecret = `tts_ext_${crypto.randomBytes(24).toString('hex')}`;
+    const tokenPrefix = rawSecret.slice(0, 16);
+    const tokenHash = sha256Hex(rawSecret);
+
+    const newToken: ExtensionToken = {
+      id: makeSafeId('tok'),
+      ownerId: uid,
+      tenantId: bundle.profile.tenantId,
+      shopId,
+      label: (options.label && options.label.trim().slice(0, 120)) || `Rotação (${shopId})`,
+      tokenHash,
+      tokenPrefix,
+      scope: 'ingest:write',
+      graceUntil: null,
+      expiresAt,
+      revokedAt: null,
+      lastUsedAt: null,
+      createdAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    this.registerToken(uid, newToken);
+
+    return {
+      newToken,
+      updatedPreviousTokens,
+      rawSecret,
+      graceUntil: options.revokePreviousImmediately ? null : graceUntilIso,
+      expiresAt,
+    };
+  }
+
+  verifyExtensionBearer(
+    rawToken: string,
+    nowMs = Date.now(),
+  ): {
     ownerId: string;
     tenantId: string;
     shopId: string;
     tokenId: string;
+    scope: string;
   } | null {
     const candidateHash = sha256Hex(rawToken);
     for (const [storedHash, meta] of this.tokenHashIndex.entries()) {
@@ -145,13 +226,20 @@ export class OperationalStore {
         if (!bundle) return null;
         const tok = bundle.extensionTokens.find((t) => t.id === meta.tokenId && !t.revokedAt);
         if (!tok) return null;
-        tok.lastUsedAt = new Date().toISOString();
+        if (tok.expiresAt && Date.parse(tok.expiresAt) <= nowMs) {
+          return null;
+        }
+        if (tok.graceUntil && Date.parse(tok.graceUntil) <= nowMs) {
+          return null;
+        }
+        tok.lastUsedAt = new Date(nowMs).toISOString();
         tok.updatedAt = tok.lastUsedAt;
         return {
           ownerId: meta.ownerId,
           tenantId: tok.tenantId,
           shopId: tok.shopId,
           tokenId: tok.id,
+          scope: tok.scope ?? 'ingest:write',
         };
       }
     }

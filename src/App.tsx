@@ -48,6 +48,7 @@ import {
   persistExecutionCreate,
   persistExecutionUpdate,
   persistExtensionTokenCreate,
+  persistExtensionTokenGraceUpdate,
   persistExtensionTokenRevoke,
   persistOutcomeCreate,
   persistOutcomeNotes,
@@ -715,6 +716,65 @@ function AppShell() {
     }
   };
 
+  const handleRotateTokens = async (options: {
+    graceHours: number;
+    expiresInDays: number;
+    revokePreviousImmediately: boolean;
+    label?: string;
+  }): Promise<{
+    token: ExtensionToken;
+    rawBearerToken: string;
+    graceUntil: string | null;
+    expiresAt: string;
+  } | null> => {
+    if (!user || !bundle) return null;
+    setBusyAction('rotate_tokens');
+    try {
+      const shopId = encodeURIComponent(bundle.profile.shopId);
+      const res = await authFetch(`/v1/shops/${shopId}/extension-tokens/rotate`, {
+        method: 'POST',
+        body: JSON.stringify({
+          grace_hours: options.graceHours,
+          expires_in_days: options.expiresInDays,
+          revoke_previous_immediately: options.revokePreviousImmediately,
+          ...(options.label?.trim() ? { label: options.label.trim() } : {}),
+        }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || 'Erro ao rotacionar tokens da extensão.');
+
+      if (data.token) {
+        await persistExtensionTokenCreate(user.uid, data.token as ExtensionToken);
+      }
+      for (const prev of (data.updatedPreviousTokens ?? []) as ExtensionToken[]) {
+        if (prev.revokedAt) {
+          await persistExtensionTokenRevoke(user.uid, prev.id, prev.revokedAt);
+        } else if (prev.graceUntil) {
+          await persistExtensionTokenGraceUpdate(user.uid, prev.id, prev.graceUntil);
+        }
+      }
+
+      await refreshServerState();
+      showToast(
+        'success',
+        options.revokePreviousImmediately
+          ? 'Rotação concluída com revogação imediata dos tokens anteriores.'
+          : `Rotação concluída com janela de graça de ${options.graceHours}h para tokens anteriores.`,
+      );
+      return {
+        token: data.token as ExtensionToken,
+        rawBearerToken: String(data.bearer_token),
+        graceUntil: (data.grace_until as string | null) ?? null,
+        expiresAt: String(data.expires_at),
+      };
+    } catch (err) {
+      showToast('error', err instanceof Error ? err.message : 'Erro ao rotacionar tokens.');
+      return null;
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleRevokeToken = async (tokenId: string) => {
     if (!user) return;
     setBusyAction(`revoke_${tokenId}`);
@@ -1165,6 +1225,7 @@ function AppShell() {
               busyAction={busyAction}
               onUpdateShopSettings={handleUpdateShopSettings}
               onCreateToken={handleCreateToken}
+              onRotateTokens={handleRotateTokens}
               onRevokeToken={handleRevokeToken}
               onDownloadExtension={handleDownloadExtension}
               onRunContractSelfTest={handleRunContractSelfTest}

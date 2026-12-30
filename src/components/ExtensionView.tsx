@@ -8,7 +8,9 @@ import {
   Download,
   FileSpreadsheet,
   KeyRound,
+  Lock,
   Play,
+  RefreshCw,
   Save,
   ShieldCheck,
   Trash2,
@@ -123,6 +125,17 @@ interface ExtensionViewProps {
     patch: Partial<Pick<UserProfile, 'shopId' | 'currency' | 'timezone' | 'dailyFixedOverhead'>>,
   ) => Promise<void>;
   onCreateToken: (label: string) => Promise<{ token: ExtensionToken; rawBearerToken: string } | null>;
+  onRotateTokens: (options: {
+    graceHours: number;
+    expiresInDays: number;
+    revokePreviousImmediately: boolean;
+    label?: string;
+  }) => Promise<{
+    token: ExtensionToken;
+    rawBearerToken: string;
+    graceUntil: string | null;
+    expiresAt: string;
+  } | null>;
   onRevokeToken: (tokenId: string) => Promise<void>;
   onDownloadExtension: () => Promise<void>;
   onRunContractSelfTest: () => Promise<ContractSelfTestResult | null>;
@@ -133,11 +146,32 @@ interface ExtensionViewProps {
   ) => Promise<{ imported: number; quarantined: number } | null>;
 }
 
+const MULTI_TENANT_RLS_SQL = `ALTER TABLE products ENABLE ROW LEVEL SECURITY;
+ALTER TABLE product_daily_metrics ENABLE ROW LEVEL SECURITY;
+ALTER TABLE product_decisions ENABLE ROW LEVEL SECURITY;
+
+ALTER TABLE products FORCE ROW LEVEL SECURITY;
+ALTER TABLE product_daily_metrics FORCE ROW LEVEL SECURITY;
+ALTER TABLE product_decisions FORCE ROW LEVEL SECURITY;
+
+CREATE POLICY tenant_isolation_products ON products
+  USING (tenant_id = current_setting('app.current_tenant_id', TRUE))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', TRUE));
+
+CREATE POLICY tenant_isolation_metrics ON product_daily_metrics
+  USING (tenant_id = current_setting('app.current_tenant_id', TRUE))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', TRUE));
+
+CREATE POLICY tenant_isolation_decisions ON product_decisions
+  USING (tenant_id = current_setting('app.current_tenant_id', TRUE))
+  WITH CHECK (tenant_id = current_setting('app.current_tenant_id', TRUE));`;
+
 export function ExtensionView({
   bundle,
   busyAction,
   onUpdateShopSettings,
   onCreateToken,
+  onRotateTokens,
   onRevokeToken,
   onDownloadExtension,
   onRunContractSelfTest,
@@ -152,7 +186,11 @@ export function ExtensionView({
   );
 
   const [tokenLabel, setTokenLabel] = useState('Chrome Operação Principal');
+  const [graceHours, setGraceHours] = useState('24');
+  const [expiresInDays, setExpiresInDays] = useState('90');
+  const [revokeImmediately, setRevokeImmediately] = useState(false);
   const [newlyCreatedSecret, setNewlyCreatedSecret] = useState<string | null>(null);
+  const [rotationNotice, setRotationNotice] = useState<string | null>(null);
   const [copiedField, setCopiedField] = useState<string | null>(null);
   const [selfTestResult, setSelfTestResult] = useState<ContractSelfTestResult | null>(null);
   const [smokeResult, setSmokeResult] = useState<SmokeE2EResult | null>(null);
@@ -416,7 +454,27 @@ export function ExtensionView({
     const res = await onCreateToken(tokenLabel.trim() || 'Chrome MV3');
     if (res) {
       setNewlyCreatedSecret(res.rawBearerToken);
+      setRotationNotice(null);
       setTokenLabel('Chrome Operação Principal');
+    }
+  };
+
+  const handleRotateTokens = async () => {
+    const parsedGrace = Math.min(168, Math.max(0, Math.round(Number(graceHours) || 0)));
+    const parsedExpires = Math.min(365, Math.max(1, Math.round(Number(expiresInDays) || 90)));
+    const res = await onRotateTokens({
+      graceHours: parsedGrace,
+      expiresInDays: parsedExpires,
+      revokePreviousImmediately: revokeImmediately,
+      label: tokenLabel.trim() || undefined,
+    });
+    if (res) {
+      setNewlyCreatedSecret(res.rawBearerToken);
+      setRotationNotice(
+        res.graceUntil
+          ? `Tokens anteriores permanecem válidos até ${formatDateTime(res.graceUntil)} (janela de graça). Novo token expira em ${formatDateTime(res.expiresAt)}.`
+          : `Tokens anteriores revogados imediatamente. Novo token expira em ${formatDateTime(res.expiresAt)}.`,
+      );
     }
   };
 
@@ -657,6 +715,56 @@ export function ExtensionView({
           </form>
         </div>
 
+        {/* Barra de Rotação Segura com Janela de Graça */}
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#E2E8F0] bg-[#F8FAFC] px-6 py-3">
+          <div className="flex flex-wrap items-center gap-3 text-xs text-[#475569]">
+            <span className="font-medium text-[#0F172A]">
+              Rotação controlada (<span className="font-mono">POST /v1/shops/{bundle.profile.shopId}/extension-tokens/rotate</span>):
+            </span>
+            <label className="inline-flex items-center gap-1.5">
+              <span>Graça (h)</span>
+              <input
+                type="number"
+                min={0}
+                max={168}
+                value={graceHours}
+                onChange={(e) => setGraceHours(e.target.value)}
+                disabled={revokeImmediately}
+                className="w-16 rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs text-[#0F172A] disabled:opacity-50"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5">
+              <span>Validade (dias)</span>
+              <input
+                type="number"
+                min={1}
+                max={365}
+                value={expiresInDays}
+                onChange={(e) => setExpiresInDays(e.target.value)}
+                className="w-16 rounded border border-[#CBD5E1] bg-white px-2 py-1 font-mono text-xs text-[#0F172A]"
+              />
+            </label>
+            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+              <input
+                type="checkbox"
+                checked={revokeImmediately}
+                onChange={(e) => setRevokeImmediately(e.target.checked)}
+                className="rounded border-[#CBD5E1]"
+              />
+              <span>Revogar anteriores imediatamente</span>
+            </label>
+          </div>
+          <button
+            type="button"
+            onClick={() => void handleRotateTokens()}
+            disabled={busyAction === 'rotate_tokens'}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#CBD5E1] bg-white px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F1F5F9] disabled:opacity-50"
+          >
+            <RefreshCw className="h-3.5 w-3.5 text-[#1D4ED8]" />
+            {busyAction === 'rotate_tokens' ? 'Rotacionando...' : 'Rotacionar tokens'}
+          </button>
+        </div>
+
         {newlyCreatedSecret && (
           <div className="border-b border-[#BBF7D0] bg-[#F0FDF4] px-6 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -667,6 +775,9 @@ export function ExtensionView({
                 <p className="mt-1 font-mono text-xs break-all text-[#14532D]">
                   {newlyCreatedSecret}
                 </p>
+                {rotationNotice && (
+                  <p className="mt-1 text-[11px] text-[#15803D]">{rotationNotice}</p>
+                )}
               </div>
               <button
                 type="button"
@@ -697,26 +808,45 @@ export function ExtensionView({
                   <th className="px-4 py-3">Prefixo</th>
                   <th className="px-4 py-3">Shop Scope</th>
                   <th className="px-4 py-3">Status</th>
-                  <th className="px-4 py-3">Criado em</th>
+                  <th className="px-4 py-3">Janela de graça / Validade</th>
                   <th className="px-4 py-3">Último uso</th>
                   <th className="px-6 py-3 text-right">Ação</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-[#E2E8F0]">
                 {bundle.extensionTokens.map((tok) => {
+                  const nowMs = Date.now();
                   const isRevoked = Boolean(tok.revokedAt);
+                  const isGraceExpired = Boolean(tok.graceUntil && Date.parse(tok.graceUntil) <= nowMs);
+                  const isExpired = Boolean(tok.expiresAt && Date.parse(tok.expiresAt) <= nowMs);
+                  const inGrace = Boolean(tok.graceUntil && !isRevoked && !isGraceExpired);
+                  const statusLabel = isRevoked
+                    ? 'Revogado'
+                    : isGraceExpired || isExpired
+                      ? 'Expirado'
+                      : inGrace
+                        ? 'Em graça'
+                        : 'Ativo';
+                  const statusClass =
+                    isRevoked || isGraceExpired || isExpired
+                      ? 'text-[#DC2626]'
+                      : inGrace
+                        ? 'text-[#D97706]'
+                        : 'text-[#16A34A]';
                   return (
                     <tr key={tok.id} className="hover:bg-[#F8FAFC]">
                       <td className="px-6 py-3 font-medium text-[#0F172A]">{tok.label}</td>
                       <td className="px-4 py-3 font-mono text-[#475569]">{tok.tokenPrefix}</td>
                       <td className="px-4 py-3 font-mono text-[#475569]">{tok.shopId}</td>
                       <td className="px-4 py-3 font-medium">
-                        <span className={isRevoked ? 'text-[#DC2626]' : 'text-[#16A34A]'}>
-                          {isRevoked ? 'Revogado' : 'Ativo'}
-                        </span>
+                        <span className={statusClass}>{statusLabel}</span>
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums text-[#64748B]">
-                        {formatDateTime(tok.createdAt)}
+                        {tok.graceUntil
+                          ? `Graça até ${formatDateTime(tok.graceUntil)}`
+                          : tok.expiresAt
+                            ? `Expira ${formatDateTime(tok.expiresAt)}`
+                            : formatDateTime(tok.createdAt)}
                       </td>
                       <td className="px-4 py-3 font-mono tabular-nums text-[#64748B]">
                         {formatDateTime(tok.lastUsedAt)}
@@ -1245,6 +1375,69 @@ export function ExtensionView({
               ))}
             </tbody>
           </table>
+        </div>
+      </section>
+
+      {/* Governança Multi-Tenant (Firestore Rules + PostgreSQL RLS) */}
+      <section className="rounded-lg border border-[#E2E8F0] bg-white">
+        <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E2E8F0] px-6 py-4">
+          <div>
+            <div className="flex items-center gap-2">
+              <Lock className="h-4 w-4 text-[#1D4ED8]" />
+              <h2 className="text-base font-semibold text-[#0F172A]">
+                Isolamento Multi-Tenant (Firestore Rules &amp; PostgreSQL RLS)
+              </h2>
+            </div>
+            <p className="mt-0.5 text-xs text-[#64748B]">
+              Cada loja opera em namespace isolado por <span className="font-mono">ownerId</span> /{' '}
+              <span className="font-mono">tenant_id</span>, com política pronta de Row-Level Security
+              para réplicas PostgreSQL (<span className="font-mono">sql/multi_tenant_rls.sql</span>).
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => void copyText('rls_sql', MULTI_TENANT_RLS_SQL)}
+            className="inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-[#E2E8F0] px-3 py-1.5 text-xs font-medium text-[#0F172A] hover:bg-[#F8FAFC]"
+          >
+            {copiedField === 'rls_sql' ? (
+              <Check className="h-3.5 w-3.5 text-[#16A34A]" />
+            ) : (
+              <Copy className="h-3.5 w-3.5" />
+            )}
+            Copiar SQL RLS
+          </button>
+        </div>
+
+        <div className="grid grid-cols-1 gap-6 p-6 lg:grid-cols-12">
+          <div className="space-y-3 text-xs text-[#475569] lg:col-span-5">
+            <div className="rounded-md border border-[#E2E8F0] bg-[#F8FAFC] p-3.5">
+              <p className="font-semibold text-[#0F172A]">Camada ativa em produção</p>
+              <ul className="mt-2 list-disc space-y-1.5 pl-4 leading-relaxed">
+                <li>
+                  Todas as coleções (<span className="font-mono">products</span>,{' '}
+                  <span className="font-mono">dailyMetrics</span>,{' '}
+                  <span className="font-mono">decisions</span>,{' '}
+                  <span className="font-mono">extensionTokens</span>) aplicam bloqueio padrão e
+                  exigem correspondência estrita de proprietário verificado.
+                </li>
+                <li>
+                  Tokens Bearer de ingestão validam <span className="font-mono">tenant_id</span> e{' '}
+                  <span className="font-mono">shop_id</span> em cada lote e nunca podem rotacionar
+                  credenciais.
+                </li>
+                <li>
+                  Em ambiente PostgreSQL, <span className="font-mono">FORCE ROW LEVEL SECURITY</span>{' '}
+                  com <span className="font-mono">SET LOCAL app.current_tenant_id</span> impede
+                  leitura cruzada mesmo sob o dono da tabela.
+                </li>
+              </ul>
+            </div>
+          </div>
+          <div className="lg:col-span-7">
+            <pre className="overflow-x-auto rounded-md border border-[#E2E8F0] bg-[#0F172A] p-4 font-mono text-[11px] leading-relaxed text-[#E2E8F0]">
+              {MULTI_TENANT_RLS_SQL}
+            </pre>
+          </div>
         </div>
       </section>
 
