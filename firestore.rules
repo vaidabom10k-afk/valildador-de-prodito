@@ -1,0 +1,638 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedOwner(userId) {
+      return isSignedIn() &&
+        request.auth.token.email_verified == true &&
+        request.auth.uid == userId;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function userRootExists(userId) {
+      return exists(/databases/$(database)/documents/users/$(userId));
+    }
+
+    function isBoundedString(val, minLen, maxLen) {
+      return val is string && val.size() >= minLen && val.size() <= maxLen;
+    }
+
+    function isOptionalBoundedString(data, key, maxLen) {
+      return !(key in data) || data[key] == null || (data[key] is string && data[key].size() <= maxLen);
+    }
+
+    function isOptionalNumber(data, key) {
+      return !(key in data) || data[key] == null || data[key] is number;
+    }
+
+    function isBoundedStringList(val, maxItems) {
+      return val is list &&
+        val.size() <= maxItems &&
+        (val.size() == 0 || (val[0] is string && val[0].size() <= 128));
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'email', 'displayName', 'tenantId', 'shopId',
+          'currency', 'timezone', 'rolloutPhase', 'killSwitchActive',
+          'dailyFixedOverhead', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'email', 'displayName', 'tenantId', 'shopId',
+          'currency', 'timezone', 'rolloutPhase', 'killSwitchActive',
+          'dailyFixedOverhead', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isBoundedString(data.email, 3, 254) &&
+        isBoundedString(data.displayName, 0, 120) &&
+        isValidId(data.tenantId) &&
+        isValidId(data.shopId) &&
+        isBoundedString(data.currency, 3, 3) &&
+        isBoundedString(data.timezone, 1, 64) &&
+        data.rolloutPhase in ['phase_1_simulation', 'phase_2_shadow', 'phase_3_semi_auto'] &&
+        data.killSwitchActive is bool &&
+        data.dailyFixedOverhead is number && data.dailyFixedOverhead >= 0 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidProduct(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'externalSkuId', 'title', 'lifecyclePhase',
+          'autonomyMode', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'externalSkuId', 'title', 'lifecyclePhase',
+          'autonomyMode', 'isActive', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isBoundedString(data.externalSkuId, 1, 128) &&
+        isBoundedString(data.title, 1, 240) &&
+        data.lifecyclePhase in ['discovery', 'organic_validation', 'price_testing', 'profitable', 'scale'] &&
+        data.autonomyMode in ['recommend_only', 'semi_auto', 'auto_capped'] &&
+        data.isActive is bool &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidCostProfile(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'productId', 'validFrom', 'unitCogs', 'packagingCost',
+          'fixedOverheadPerUnit', 'taxRate', 'returnProvisionRate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'productId', 'validFrom', 'validTo', 'unitCogs', 'packagingCost',
+          'fixedOverheadPerUnit', 'taxRate', 'returnProvisionRate', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.productId) &&
+        isBoundedString(data.validFrom, 10, 10) &&
+        isOptionalBoundedString(data, 'validTo', 10) &&
+        data.unitCogs is number && data.unitCogs >= 0 &&
+        data.packagingCost is number && data.packagingCost >= 0 &&
+        data.fixedOverheadPerUnit is number && data.fixedOverheadPerUnit >= 0 &&
+        data.taxRate is number && data.taxRate >= 0 && data.taxRate < 1 &&
+        data.returnProvisionRate is number && data.returnProvisionRate >= 0 && data.returnProvisionRate < 1 &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDailyMetric(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'productId', 'metricDate', 'sourceType', 'schemaVersion',
+          'collectedAt', 'ordersCount', 'unitsSold', 'grossRevenue',
+          'cancellationsCount', 'refundsAmount', 'platformFeesAmount',
+          'affiliateCommAmount', 'adSpend', 'isComplete', 'missingFields',
+          'rawPayloadHash', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'productId', 'metricDate', 'sourceType', 'schemaVersion',
+          'collectedAt', 'ordersCount', 'unitsSold', 'grossRevenue', 'observedPrice',
+          'cancellationsCount', 'refundsAmount', 'platformFeesAmount',
+          'affiliateCommAmount', 'visits', 'views', 'conversionRate',
+          'organicRevenue', 'paidRevenue', 'adSpend', 'stockOnHand',
+          'isComplete', 'missingFields', 'rawPayloadHash', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.productId) &&
+        isBoundedString(data.metricDate, 10, 10) &&
+        data.sourceType in ['extension', 'official_api', 'csv_import'] &&
+        isBoundedString(data.schemaVersion, 1, 32) &&
+        isBoundedString(data.collectedAt, 10, 64) &&
+        data.ordersCount is int && data.ordersCount >= 0 &&
+        data.unitsSold is int && data.unitsSold >= 0 &&
+        data.grossRevenue is number && data.grossRevenue >= 0 &&
+        isOptionalNumber(data, 'observedPrice') &&
+        data.cancellationsCount is int && data.cancellationsCount >= 0 &&
+        data.refundsAmount is number && data.refundsAmount >= 0 &&
+        data.platformFeesAmount is number && data.platformFeesAmount >= 0 &&
+        data.affiliateCommAmount is number && data.affiliateCommAmount >= 0 &&
+        isOptionalNumber(data, 'visits') &&
+        isOptionalNumber(data, 'views') &&
+        isOptionalNumber(data, 'conversionRate') &&
+        isOptionalNumber(data, 'organicRevenue') &&
+        isOptionalNumber(data, 'paidRevenue') &&
+        data.adSpend is number && data.adSpend >= 0 &&
+        isOptionalNumber(data, 'stockOnHand') &&
+        data.isComplete is bool &&
+        isBoundedStringList(data.missingFields, 30) &&
+        isBoundedString(data.rawPayloadHash, 16, 128) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDecisionRun(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'runDate', 'engineVersion', 'status',
+          'productsEvaluated', 'startedAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'runDate', 'engineVersion', 'modelVersion', 'status',
+          'productsEvaluated', 'startedAt', 'finishedAt', 'createdAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isBoundedString(data.runDate, 10, 10) &&
+        isBoundedString(data.engineVersion, 1, 64) &&
+        isOptionalBoundedString(data, 'modelVersion', 64) &&
+        data.status in ['running', 'completed', 'failed', 'partial'] &&
+        data.productsEvaluated is int && data.productsEvaluated >= 0 &&
+        isBoundedString(data.startedAt, 10, 64) &&
+        isOptionalBoundedString(data, 'finishedAt', 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidProductDecision(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'runId', 'productId', 'referenceDate', 'phaseAtDecision',
+          'actionType', 'mathSnapshot', 'guardrailsPassed', 'guardrailReasons',
+          'rationaleText', 'confidenceScore', 'executionStatus', 'decidedBy',
+          'approvalVersion', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'runId', 'productId', 'referenceDate', 'phaseAtDecision',
+          'actionType', 'proposedPrice', 'proposedAdBudget', 'mathSnapshot',
+          'guardrailsPassed', 'guardrailReasons', 'rationaleText', 'confidenceScore',
+          'executionStatus', 'decidedBy', 'approvalVersion', 'approvedBy',
+          'approvedAt', 'rejectionReason', 'executedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.runId) &&
+        isValidId(data.productId) &&
+        isBoundedString(data.referenceDate, 10, 10) &&
+        isBoundedString(data.phaseAtDecision, 1, 48) &&
+        data.actionType in [
+          'hold_price', 'test_price_increase', 'cap_price', 'block_incomplete_data',
+          'recommend_ads_test', 'activate_affiliates', 'pause_ads_guardrail'
+        ] &&
+        isOptionalNumber(data, 'proposedPrice') &&
+        isOptionalNumber(data, 'proposedAdBudget') &&
+        data.mathSnapshot is map &&
+        data.guardrailsPassed is bool &&
+        isBoundedStringList(data.guardrailReasons, 30) &&
+        isBoundedString(data.rationaleText, 1, 2000) &&
+        data.confidenceScore is number && data.confidenceScore >= 0 && data.confidenceScore <= 1 &&
+        data.executionStatus in ['pending_approval', 'approved', 'executed', 'rejected', 'failed'] &&
+        isBoundedString(data.decidedBy, 1, 128) &&
+        data.approvalVersion is int && data.approvalVersion >= 1 &&
+        isOptionalBoundedString(data, 'approvedBy', 128) &&
+        isOptionalBoundedString(data, 'approvedAt', 64) &&
+        isOptionalBoundedString(data, 'rejectionReason', 1000) &&
+        isOptionalBoundedString(data, 'executedAt', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidDecisionExecution(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'decisionId', 'idempotencyKey', 'executionChannel',
+          'actionType', 'revalidationPassed', 'revalidationReasons',
+          'status', 'executedBy', 'startedAt', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'decisionId', 'idempotencyKey', 'executionChannel',
+          'actionType', 'targetPrice', 'targetAdBudget', 'previousPrice',
+          'previousAdBudget', 'revalidationPassed', 'revalidationReasons',
+          'status', 'externalReferenceId', 'errorCode', 'executedBy',
+          'startedAt', 'finishedAt', 'rolledBackAt', 'rollbackReason',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.decisionId) &&
+        isBoundedString(data.idempotencyKey, 6, 180) &&
+        data.executionChannel in ['tiktok_shop_api', 'ads_api', 'manual_ack'] &&
+        isBoundedString(data.actionType, 1, 64) &&
+        isOptionalNumber(data, 'targetPrice') &&
+        isOptionalNumber(data, 'targetAdBudget') &&
+        isOptionalNumber(data, 'previousPrice') &&
+        isOptionalNumber(data, 'previousAdBudget') &&
+        data.revalidationPassed is bool &&
+        isBoundedStringList(data.revalidationReasons, 30) &&
+        data.status in ['queued', 'in_flight', 'succeeded', 'failed', 'rolled_back'] &&
+        isOptionalBoundedString(data, 'externalReferenceId', 128) &&
+        isOptionalBoundedString(data, 'errorCode', 128) &&
+        isBoundedString(data.executedBy, 1, 128) &&
+        isBoundedString(data.startedAt, 10, 64) &&
+        isOptionalBoundedString(data, 'finishedAt', 64) &&
+        isOptionalBoundedString(data, 'rolledBackAt', 64) &&
+        isOptionalBoundedString(data, 'rollbackReason', 1000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'decisionId', 'eventType', 'actorId',
+          'actorRole', 'payloadSnapshot', 'occurredAt', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'decisionId', 'executionId', 'eventType', 'actorId',
+          'actorRole', 'payloadSnapshot', 'occurredAt', 'createdAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.decisionId) &&
+        isOptionalBoundedString(data, 'executionId', 128) &&
+        data.eventType in [
+          'decision_created', 'approved', 'rejected', 'revalidation_blocked',
+          'execution_started', 'execution_succeeded', 'execution_failed',
+          'rollback_requested', 'rollback_completed'
+        ] &&
+        isBoundedString(data.actorId, 1, 128) &&
+        data.actorRole in ['system_worker', 'operator', 'admin'] &&
+        data.payloadSnapshot is map &&
+        isBoundedString(data.occurredAt, 10, 64) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidOutcome(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'decisionId', 'evaluationWindowDays', 'evaluatedAt',
+          'netProfitBefore', 'netProfitAfter', 'unitsBefore', 'unitsAfter',
+          'wasSuccessful', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'decisionId', 'evaluationWindowDays', 'evaluatedAt',
+          'netProfitBefore', 'netProfitAfter', 'unitsBefore', 'unitsAfter',
+          'effectiveRoas', 'wasSuccessful', 'notes', 'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.decisionId) &&
+        data.evaluationWindowDays is int && data.evaluationWindowDays >= 1 && data.evaluationWindowDays <= 90 &&
+        isBoundedString(data.evaluatedAt, 10, 64) &&
+        data.netProfitBefore is number &&
+        data.netProfitAfter is number &&
+        data.unitsBefore is number &&
+        data.unitsAfter is number &&
+        isOptionalNumber(data, 'effectiveRoas') &&
+        data.wasSuccessful is bool &&
+        isBoundedString(data.notes, 0, 2000) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidExtensionToken(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'tenantId', 'shopId', 'label',
+          'tokenHash', 'tokenPrefix', 'createdAt', 'updatedAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'tenantId', 'shopId', 'label',
+          'tokenHash', 'tokenPrefix', 'revokedAt', 'lastUsedAt',
+          'createdAt', 'updatedAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.tenantId) &&
+        isValidId(data.shopId) &&
+        isBoundedString(data.label, 1, 120) &&
+        isBoundedString(data.tokenHash, 64, 64) &&
+        isBoundedString(data.tokenPrefix, 6, 24) &&
+        isOptionalBoundedString(data, 'revokedAt', 64) &&
+        isOptionalBoundedString(data, 'lastUsedAt', 64) &&
+        data.createdAt is timestamp &&
+        data.updatedAt is timestamp;
+    }
+
+    function isValidAdPlan(data, userId) {
+      return data.keys().hasAll([
+          'ownerId', 'productId', 'title', 'dailyBudget',
+          'targetCpa', 'minRoas', 'targetRoas', 'planMarkdown', 'createdAt'
+        ]) &&
+        data.keys().hasOnly([
+          'ownerId', 'productId', 'title', 'dailyBudget',
+          'targetCpa', 'minRoas', 'targetRoas', 'planMarkdown', 'createdAt'
+        ]) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        isValidId(data.productId) &&
+        isBoundedString(data.title, 1, 240) &&
+        data.dailyBudget is number && data.dailyBudget >= 0 &&
+        data.targetCpa is number && data.targetCpa >= 0 &&
+        data.minRoas is number && data.minRoas >= 0 &&
+        data.targetRoas is number && data.targetRoas >= 0 &&
+        isBoundedString(data.planMarkdown, 1, 8000) &&
+        data.createdAt is timestamp;
+    }
+
+    function isValidChatMessage(data, userId) {
+      return data.keys().hasAll(['ownerId', 'role', 'content', 'createdAt']) &&
+        data.keys().hasOnly(['ownerId', 'role', 'content', 'productId', 'createdAt']) &&
+        data.ownerId == userId &&
+        isValidId(data.ownerId) &&
+        data.role in ['user', 'assistant'] &&
+        isBoundedString(data.content, 1, 12000) &&
+        isOptionalBoundedString(data, 'productId', 128) &&
+        data.createdAt is timestamp;
+    }
+
+    match /users/{userId} {
+      allow get: if isVerifiedOwner(userId) && isValidId(userId);
+      allow list: if false;
+      allow create: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().createdAt == request.time &&
+        incoming().updatedAt == request.time;
+      allow update: if isVerifiedOwner(userId) &&
+        isValidId(userId) &&
+        isValidUserProfile(incoming(), userId) &&
+        incoming().ownerId == existing().ownerId &&
+        incoming().createdAt == existing().createdAt &&
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'displayName', 'shopId', 'currency', 'timezone',
+          'rolloutPhase', 'killSwitchActive', 'dailyFixedOverhead', 'updatedAt'
+        ]);
+      allow delete: if false;
+
+      match /products/{productId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(productId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(productId) &&
+          isValidProduct(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(productId) &&
+          isValidProduct(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().externalSkuId == existing().externalSkuId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'lifecyclePhase', 'autonomyMode', 'isActive', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['autonomyMode', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['lifecyclePhase', 'updatedAt'])
+          );
+        allow delete: if false;
+      }
+
+      match /costProfiles/{costId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(costId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(costId) &&
+          isValidCostProfile(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(costId) &&
+          isValidCostProfile(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().productId == existing().productId &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['validTo', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /dailyMetrics/{metricId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(metricId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(metricId) &&
+          isValidDailyMetric(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(metricId) &&
+          isValidDailyMetric(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().productId == existing().productId &&
+          incoming().metricDate == existing().metricDate &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'schemaVersion', 'collectedAt', 'ordersCount', 'unitsSold', 'grossRevenue',
+            'observedPrice', 'cancellationsCount', 'refundsAmount', 'platformFeesAmount',
+            'affiliateCommAmount', 'visits', 'views', 'conversionRate', 'organicRevenue',
+            'paidRevenue', 'adSpend', 'stockOnHand', 'isComplete', 'missingFields',
+            'rawPayloadHash', 'updatedAt'
+          ]);
+        allow delete: if false;
+      }
+
+      match /decisionRuns/{runId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(runId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(runId) &&
+          isValidDecisionRun(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          userRootExists(userId);
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /decisions/{decisionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(decisionId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(decisionId) &&
+          isValidProductDecision(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(decisionId) &&
+          isValidProductDecision(incoming(), userId) &&
+          existing().executionStatus in ['pending_approval', 'approved'] &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().runId == existing().runId &&
+          incoming().productId == existing().productId &&
+          incoming().mathSnapshot == existing().mathSnapshot &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            (existing().executionStatus == 'pending_approval' &&
+              incoming().executionStatus == 'approved' &&
+              incoming().approvalVersion == existing().approvalVersion + 1 &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['executionStatus', 'approvalVersion', 'approvedBy', 'approvedAt', 'updatedAt'])) ||
+            (existing().executionStatus == 'pending_approval' &&
+              incoming().executionStatus == 'rejected' &&
+              incoming().approvalVersion == existing().approvalVersion + 1 &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['executionStatus', 'approvalVersion', 'rejectionReason', 'updatedAt'])) ||
+            (existing().executionStatus == 'approved' &&
+              incoming().executionStatus in ['executed', 'failed'] &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['executionStatus', 'executedAt', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      match /executions/{executionId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(executionId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(executionId) &&
+          isValidDecisionExecution(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(executionId) &&
+          isValidDecisionExecution(incoming(), userId) &&
+          existing().status != 'rolled_back' &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().decisionId == existing().decisionId &&
+          incoming().idempotencyKey == existing().idempotencyKey &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'externalReferenceId', 'errorCode', 'finishedAt', 'updatedAt']) ||
+            (existing().status == 'succeeded' &&
+              incoming().status == 'rolled_back' &&
+              incoming().diff(existing()).affectedKeys().hasOnly(['status', 'rolledBackAt', 'rollbackReason', 'updatedAt']))
+          );
+        allow delete: if false;
+      }
+
+      match /auditLogs/{auditId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(auditId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(auditId) &&
+          isValidAuditLog(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          userRootExists(userId);
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /outcomes/{outcomeId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(outcomeId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(outcomeId) &&
+          isValidOutcome(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(outcomeId) &&
+          isValidOutcome(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().decisionId == existing().decisionId &&
+          incoming().netProfitBefore == existing().netProfitBefore &&
+          incoming().netProfitAfter == existing().netProfitAfter &&
+          incoming().wasSuccessful == existing().wasSuccessful &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['notes', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /extensionTokens/{tokenId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(tokenId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          isValidExtensionToken(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          incoming().updatedAt == request.time &&
+          userRootExists(userId);
+        allow update: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(tokenId) &&
+          isValidExtensionToken(incoming(), userId) &&
+          incoming().ownerId == existing().ownerId &&
+          incoming().tokenHash == existing().tokenHash &&
+          incoming().createdAt == existing().createdAt &&
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['revokedAt', 'lastUsedAt', 'updatedAt']);
+        allow delete: if false;
+      }
+
+      match /adPlans/{planId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(planId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(planId) &&
+          isValidAdPlan(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          userRootExists(userId);
+        allow update: if false;
+        allow delete: if false;
+      }
+
+      match /chatMessages/{messageId} {
+        allow get: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(messageId);
+        allow list: if isVerifiedOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerifiedOwner(userId) &&
+          isValidId(userId) &&
+          isValidId(messageId) &&
+          isValidChatMessage(incoming(), userId) &&
+          incoming().createdAt == request.time &&
+          userRootExists(userId);
+        allow update: if false;
+        allow delete: if isVerifiedOwner(userId) && isValidId(userId) && isValidId(messageId);
+      }
+    }
+  }
+}

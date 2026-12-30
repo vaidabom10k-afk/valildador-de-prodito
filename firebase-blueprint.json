@@ -1,0 +1,305 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Configuração operacional da loja e governança de fases do operador autenticado.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 3 },
+        "timezone": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "rolloutPhase": { "type": "string", "enum": ["phase_1_simulation", "phase_2_shadow", "phase_3_semi_auto"] },
+        "killSwitchActive": { "type": "boolean" },
+        "dailyFixedOverhead": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "email", "displayName", "tenantId", "shopId", "currency", "timezone", "rolloutPhase", "killSwitchActive", "dailyFixedOverhead", "createdAt", "updatedAt"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Produto monitorado da TikTok Shop com fase de evolução e modo de autonomia.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "externalSkuId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "lifecyclePhase": { "type": "string", "enum": ["discovery", "organic_validation", "price_testing", "profitable", "scale"] },
+        "autonomyMode": { "type": "string", "enum": ["recommend_only", "semi_auto", "auto_capped"] },
+        "isActive": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "externalSkuId", "title", "lifecyclePhase", "autonomyMode", "isActive", "createdAt", "updatedAt"]
+    },
+    "CostProfile": {
+      "title": "CostProfile",
+      "description": "Perfil de custo unitário com vigência histórica por data.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "validFrom": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "validTo": { "type": "string", "maxLength": 10 },
+        "unitCogs": { "type": "number" },
+        "packagingCost": { "type": "number" },
+        "fixedOverheadPerUnit": { "type": "number" },
+        "taxRate": { "type": "number" },
+        "returnProvisionRate": { "type": "number" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "productId", "validFrom", "unitCogs", "packagingCost", "fixedOverheadPerUnit", "taxRate", "returnProvisionRate", "createdAt", "updatedAt"]
+    },
+    "DailyMetric": {
+      "title": "DailyMetric",
+      "description": "Snapshot diário coletado via extensão Chrome MV3 com hash e status de completude.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "metricDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "sourceType": { "type": "string", "enum": ["extension", "official_api", "csv_import"] },
+        "schemaVersion": { "type": "string", "maxLength": 32 },
+        "collectedAt": { "type": "string", "maxLength": 64 },
+        "ordersCount": { "type": "integer" },
+        "unitsSold": { "type": "integer" },
+        "grossRevenue": { "type": "number" },
+        "observedPrice": { "type": "number" },
+        "cancellationsCount": { "type": "integer" },
+        "refundsAmount": { "type": "number" },
+        "platformFeesAmount": { "type": "number" },
+        "affiliateCommAmount": { "type": "number" },
+        "visits": { "type": "integer" },
+        "views": { "type": "integer" },
+        "conversionRate": { "type": "number" },
+        "organicRevenue": { "type": "number" },
+        "paidRevenue": { "type": "number" },
+        "adSpend": { "type": "number" },
+        "stockOnHand": { "type": "integer" },
+        "isComplete": { "type": "boolean" },
+        "missingFields": { "type": "array" },
+        "rawPayloadHash": { "type": "string", "minLength": 16, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "productId", "metricDate", "sourceType", "schemaVersion", "collectedAt", "ordersCount", "unitsSold", "grossRevenue", "cancellationsCount", "refundsAmount", "platformFeesAmount", "affiliateCommAmount", "adSpend", "isComplete", "missingFields", "rawPayloadHash", "createdAt", "updatedAt"]
+    },
+    "DecisionRun": {
+      "title": "DecisionRun",
+      "description": "Registro de execução do ciclo de decisão da Camada 1 + Google AI.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "runDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "engineVersion": { "type": "string", "maxLength": 64 },
+        "modelVersion": { "type": "string", "maxLength": 64 },
+        "status": { "type": "string", "enum": ["running", "completed", "failed", "partial"] },
+        "productsEvaluated": { "type": "integer" },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "finishedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "runDate", "engineVersion", "status", "productsEvaluated", "startedAt", "createdAt"]
+    },
+    "ProductDecision": {
+      "title": "ProductDecision",
+      "description": "Decisão auditável com mathSnapshot imutável, guardrails, approvalVersion e justificativa da IA.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "runId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "referenceDate": { "type": "string", "minLength": 10, "maxLength": 10 },
+        "phaseAtDecision": { "type": "string", "maxLength": 48 },
+        "actionType": { "type": "string", "enum": ["hold_price", "test_price_increase", "cap_price", "block_incomplete_data", "recommend_ads_test", "activate_affiliates", "pause_ads_guardrail"] },
+        "proposedPrice": { "type": "number" },
+        "proposedAdBudget": { "type": "number" },
+        "mathSnapshot": { "type": "object" },
+        "guardrailsPassed": { "type": "boolean" },
+        "guardrailReasons": { "type": "array" },
+        "rationaleText": { "type": "string", "minLength": 1, "maxLength": 2000 },
+        "confidenceScore": { "type": "number" },
+        "executionStatus": { "type": "string", "enum": ["pending_approval", "approved", "executed", "rejected", "failed"] },
+        "decidedBy": { "type": "string", "maxLength": 128 },
+        "approvalVersion": { "type": "integer" },
+        "approvedBy": { "type": "string", "maxLength": 128 },
+        "approvedAt": { "type": "string", "maxLength": 64 },
+        "rejectionReason": { "type": "string", "maxLength": 1000 },
+        "executedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "runId", "productId", "referenceDate", "phaseAtDecision", "actionType", "mathSnapshot", "guardrailsPassed", "guardrailReasons", "rationaleText", "confidenceScore", "executionStatus", "decidedBy", "approvalVersion", "createdAt", "updatedAt"]
+    },
+    "DecisionExecution": {
+      "title": "DecisionExecution",
+      "description": "Tentativa idempotente de execução de decisão aprovada com suporte a rollback.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "decisionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotencyKey": { "type": "string", "minLength": 6, "maxLength": 180 },
+        "executionChannel": { "type": "string", "enum": ["tiktok_shop_api", "ads_api", "manual_ack"] },
+        "actionType": { "type": "string", "maxLength": 64 },
+        "targetPrice": { "type": "number" },
+        "targetAdBudget": { "type": "number" },
+        "previousPrice": { "type": "number" },
+        "previousAdBudget": { "type": "number" },
+        "revalidationPassed": { "type": "boolean" },
+        "revalidationReasons": { "type": "array" },
+        "status": { "type": "string", "enum": ["queued", "in_flight", "succeeded", "failed", "rolled_back"] },
+        "externalReferenceId": { "type": "string", "maxLength": 128 },
+        "errorCode": { "type": "string", "maxLength": 128 },
+        "executedBy": { "type": "string", "maxLength": 128 },
+        "startedAt": { "type": "string", "maxLength": 64 },
+        "finishedAt": { "type": "string", "maxLength": 64 },
+        "rolledBackAt": { "type": "string", "maxLength": 64 },
+        "rollbackReason": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "decisionId", "idempotencyKey", "executionChannel", "actionType", "revalidationPassed", "revalidationReasons", "status", "executedBy", "startedAt", "createdAt", "updatedAt"]
+    },
+    "DecisionAuditLog": {
+      "title": "DecisionAuditLog",
+      "description": "Log append-only imutável de todos os eventos do ciclo de vida das decisões.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "decisionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "executionId": { "type": "string", "maxLength": 128 },
+        "eventType": { "type": "string", "enum": ["decision_created", "approved", "rejected", "revalidation_blocked", "execution_started", "execution_succeeded", "execution_failed", "rollback_requested", "rollback_completed"] },
+        "actorId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorRole": { "type": "string", "enum": ["system_worker", "operator", "admin"] },
+        "payloadSnapshot": { "type": "object" },
+        "occurredAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "decisionId", "eventType", "actorId", "actorRole", "payloadSnapshot", "occurredAt", "createdAt"]
+    },
+    "DecisionOutcome": {
+      "title": "DecisionOutcome",
+      "description": "Avaliação pós-decisão com janelas isoladas antes/depois e anotações de contexto.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "decisionId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "evaluationWindowDays": { "type": "integer" },
+        "evaluatedAt": { "type": "string", "maxLength": 64 },
+        "netProfitBefore": { "type": "number" },
+        "netProfitAfter": { "type": "number" },
+        "unitsBefore": { "type": "number" },
+        "unitsAfter": { "type": "number" },
+        "effectiveRoas": { "type": "number" },
+        "wasSuccessful": { "type": "boolean" },
+        "notes": { "type": "string", "maxLength": 2000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "decisionId", "evaluationWindowDays", "evaluatedAt", "netProfitBefore", "netProfitAfter", "unitsBefore", "unitsAfter", "wasSuccessful", "notes", "createdAt", "updatedAt"]
+    },
+    "ExtensionToken": {
+      "title": "ExtensionToken",
+      "description": "Metadados e hash SHA-256 de tokens Bearer revogáveis da extensão Chrome MV3.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "tenantId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "shopId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "label": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "tokenHash": { "type": "string", "minLength": 64, "maxLength": 64 },
+        "tokenPrefix": { "type": "string", "minLength": 6, "maxLength": 24 },
+        "revokedAt": { "type": "string", "maxLength": 64 },
+        "lastUsedAt": { "type": "string", "maxLength": 64 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "tenantId", "shopId", "label", "tokenHash", "tokenPrefix", "createdAt", "updatedAt"]
+    },
+    "AdPlan": {
+      "title": "AdPlan",
+      "description": "Plano estruturado de campanha TikTok Ads gerado pelo Google AI.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "productId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "title": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "dailyBudget": { "type": "number" },
+        "targetCpa": { "type": "number" },
+        "minRoas": { "type": "number" },
+        "targetRoas": { "type": "number" },
+        "planMarkdown": { "type": "string", "minLength": 1, "maxLength": 8000 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "productId", "title", "dailyBudget", "targetCpa", "minRoas", "targetRoas", "planMarkdown", "createdAt"]
+    },
+    "ChatMessage": {
+      "title": "ChatMessage",
+      "description": "Histórico de mensagens do Chat Google AI contextualizado com a operação.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": { "type": "string", "enum": ["user", "assistant"] },
+        "content": { "type": "string", "minLength": 1, "maxLength": 12000 },
+        "productId": { "type": "string", "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "role", "content", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Perfil operacional, configurações de loja, fase de rollout e Kill Switch do usuário."
+    },
+    "/users/{userId}/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Produtos monitorados da TikTok Shop do usuário."
+    },
+    "/users/{userId}/costProfiles/{costId}": {
+      "schema": { "$ref": "#/entities/CostProfile" },
+      "description": "Perfis de custo versionados por data de vigência."
+    },
+    "/users/{userId}/dailyMetrics/{metricId}": {
+      "schema": { "$ref": "#/entities/DailyMetric" },
+      "description": "Série histórica diária coletada pela extensão Chrome MV3."
+    },
+    "/users/{userId}/decisionRuns/{runId}": {
+      "schema": { "$ref": "#/entities/DecisionRun" },
+      "description": "Histórico de execuções do motor determinístico + Google AI."
+    },
+    "/users/{userId}/decisions/{decisionId}": {
+      "schema": { "$ref": "#/entities/ProductDecision" },
+      "description": "Decisões auditáveis com mathSnapshot imutável e approvalVersion."
+    },
+    "/users/{userId}/executions/{executionId}": {
+      "schema": { "$ref": "#/entities/DecisionExecution" },
+      "description": "Tentativas de execução idempotentes com suporte a rollback."
+    },
+    "/users/{userId}/auditLogs/{auditId}": {
+      "schema": { "$ref": "#/entities/DecisionAuditLog" },
+      "description": "Log imutável append-only de auditoria das decisões e execuções."
+    },
+    "/users/{userId}/outcomes/{outcomeId}": {
+      "schema": { "$ref": "#/entities/DecisionOutcome" },
+      "description": "Avaliações pós-decisão com janelas isoladas de 7 dias."
+    },
+    "/users/{userId}/extensionTokens/{tokenId}": {
+      "schema": { "$ref": "#/entities/ExtensionToken" },
+      "description": "Hashes SHA-256 de tokens Bearer revogáveis da extensão Chrome."
+    },
+    "/users/{userId}/adPlans/{planId}": {
+      "schema": { "$ref": "#/entities/AdPlan" },
+      "description": "Planos de campanha gerados pelo Google AI."
+    },
+    "/users/{userId}/chatMessages/{messageId}": {
+      "schema": { "$ref": "#/entities/ChatMessage" },
+      "description": "Histórico de conversas com o Gestor de IA (Google AI)."
+    }
+  }
+}

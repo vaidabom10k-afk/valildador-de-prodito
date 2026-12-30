@@ -1,0 +1,6 @@
+{
+  "name": "Validador de Produtos — AI",
+  "description": "Gestor de inteligência artificial para TikTok Shop com motor matemático determinístico, ingestão assinada para extensão Chrome MV3, fluxo auditável de aprovação com rollback e chat integrado com Google AI.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
